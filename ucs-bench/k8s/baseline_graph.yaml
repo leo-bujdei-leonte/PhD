@@ -1,0 +1,80 @@
+# Qwen3-VL-8B baseline (64 uniform frames) + DirectMe retrieval (graph text and keyframes from
+# the Objects365 run). Logic and caveats are in scripts/baseline_graph.py and baseline_graph.sh.
+# Needs /pvc/runs/baselines/frames_1fps (baseline.yaml) and /pvc/runs/o365/full/full.json (o365.yaml).
+#
+# One 1-GPU job per shard; RUN/NSHARDS/SHARD are filled in with sed. Any GPU (8B inference only).
+# The last shard of a run merges.
+#
+#   kubectl create configmap s2992811-ucs-bench-scripts --from-file=PhD/ucs-bench/k8s/scripts \
+#     --dry-run=client -o yaml | kubectl replace -f -
+#   # check: 10-video subset, 1 shard, all three variants (incl. the unmodified baseline prompt)
+#   sed 's/RUN/subset/g; s/NSHARDS/1/g; s/SHARD/0/g' PhD/ucs-bench/k8s/baseline_graph.yaml | kubectl create -f -
+#   # full
+#   N=8; for i in $(seq 0 $((N-1))); do
+#     sed "s/RUN/full/g; s/NSHARDS/$N/g; s/SHARD/$i/g" PhD/ucs-bench/k8s/baseline_graph.yaml | kubectl create -f - -o name
+#   done
+# Output: /pvc/runs/baseline_graph/<run>/<run>.json
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: ucs-bgraph-RUN-SHARD-
+ labels:
+  kueue.x-k8s.io/queue-name:  eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 1
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   containers:
+   - name: ucs-bench
+     image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+     command: ["/bin/bash", "/scripts/baseline_graph.sh", "RUN", "NSHARDS"]
+     env:
+     - name: JOB_COMPLETION_INDEX
+       value: "SHARD"
+     - name: HF_HOME
+       value: /pvc/hf
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     # Pods see 124 host CPUs but are limited to 16 below. Keep = cpu limit.
+     - name: OMP_NUM_THREADS
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     resources:
+      requests:
+       cpu: 16
+       memory: '64Gi'
+      limits:
+       cpu: 16
+       memory: '96Gi'
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: scripts
+       mountPath: /scripts
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-ucs-bench
+   - name: scripts
+     configMap:
+      name: s2992811-ucs-bench-scripts
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

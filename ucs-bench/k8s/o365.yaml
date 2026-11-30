@@ -1,0 +1,89 @@
+# DirectMe + Qwen3-VL-8B with the authors' own pipeline (directme/eval/eval_ucsbench.py) at its
+# defaults: Objects365 vocabulary, YOLO-World v8m, SAM2 b+, every frame, causal retrieval.
+# Logic and caveats are in scripts/o365.sh. Reuses the 1 fps frames of the full run
+# (/pvc/runs/full/frames); builds new graphs in /pvc/runs/o365/graphs.
+#
+# One 1-GPU job per shard; RUN/NSHARDS/SHARD are filled in with sed. Any GPU except the 40 GB
+# A100 (DA3 runs over 300-frame chunks). The last shard of a run merges.
+#
+#   kubectl create configmap s2992811-ucs-bench-scripts --from-file=PhD/ucs-bench/k8s/scripts \
+#     --dry-run=client -o yaml | kubectl replace -f -
+#   # smoke test: 10-video subset, 1 shard (also downloads the extra checkpoints)
+#   sed 's/RUN/subset/g; s/NSHARDS/1/g; s/SHARD/0/g' PhD/ucs-bench/k8s/o365.yaml | kubectl create -f -
+#   # full: N shards
+#   N=12; for i in $(seq 0 $((N-1))); do
+#     sed "s/RUN/full/g; s/NSHARDS/$N/g; s/SHARD/$i/g" PhD/ucs-bench/k8s/o365.yaml | kubectl create -f - -o name
+#   done
+# Output: /pvc/runs/o365/<run>/<run>.json (per-shard: shard-<i>.json, logs/build-<i>.log, logs/eval-<i>.log)
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: ucs-o365-RUN-SHARD-
+ labels:
+  kueue.x-k8s.io/queue-name:  eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 1
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   affinity:
+    nodeAffinity:
+     requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: nvidia.com/gpu.product
+          operator: NotIn
+          values: ["NVIDIA-A100-SXM4-40GB"]
+   containers:
+   - name: ucs-bench
+     image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+     command: ["/bin/bash", "/scripts/o365.sh", "RUN", "NSHARDS"]
+     env:
+     - name: JOB_COMPLETION_INDEX
+       value: "SHARD"
+     - name: HF_HOME
+       value: /pvc/hf
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     # Pods see 124 host CPUs but are limited to 16 below. Keep = cpu limit.
+     - name: OMP_NUM_THREADS
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     resources:
+      requests:
+       cpu: 16
+       memory: '64Gi'
+      limits:
+       cpu: 16
+       memory: '96Gi'
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: scripts
+       mountPath: /scripts
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-ucs-bench
+   - name: scripts
+     configMap:
+      name: s2992811-ucs-bench-scripts
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

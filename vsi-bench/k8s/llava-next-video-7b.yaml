@@ -1,0 +1,177 @@
+# VSI-Bench evaluation of LLaVA-NeXT-Video-7B, following the thinking-in-space README
+# ("Installation", then "Evaluation" with evaluate_all_in_one.sh), for this one model:
+#   bash evaluate_all_in_one.sh --model llava_next_video_7b_qwen2_32f --benchmark vsibench
+# i.e. lmms_eval's llava_vid wrapper on lmms-lab/LLaVA-NeXT-Video-7B-Qwen2 (now redirected to
+# lmms-lab/LLaVA-Video-7B-Qwen2), 32 uniformly sampled frames, greedy decoding.
+#
+# Everything lives on the existing UCS-Bench PVC under /pvc/vsi-bench, so only the first run
+# pays for setup (~25 GB of downloads); later runs skip straight to the evaluation:
+#   /pvc/vsi-bench/thinking-in-space   repo @ THINKING_COMMIT + submodules (LLaVA-NeXT, transformers, ...)
+#   /pvc/vsi-bench/venv                Python env (the image's torch via system site-packages)
+#   /pvc/vsi-bench/hf                  HF_HOME: model weights, VSI-Bench, videos in hf/vsibench/
+#   /pvc/vsi-bench/runs/<UTC time>-<model>/   eval.log + lmms_eval output (vsibench/...)
+# Run one job at a time until a first run has got past setup (setup is not safe to race).
+#
+#   kubectl create -f PhD/vsi-bench/k8s/llava-next-video-7b.yaml
+#   kubectl logs -f job/<name>
+# Copy results out with PhD/ucs-bench/k8s/pvc-shell.yaml (same PVC).
+#
+# Departures from the README, all needed to run it here:
+# - Python 3.11 from the pytorch image, not conda 3.10; deps that the README leaves unpinned
+#   but that break against its pinned transformers 4.45.0.dev0 / datasets 2.16.1 are held at
+#   versions from that time (constraints.txt below).
+# - Submodule URLs are git@github.com:... and pods have no SSH key, so git rewrites them to https.
+# - vsibench.yaml passes token=True to datasets.load_dataset, which fails without a stored
+#   Hugging Face login; the dataset is public, so the line is dropped.
+# - lmms_eval has no resume, so a retried pod reruns the whole evaluation (setup is cached).
+#
+# Runtime: about 2-4 h on one GPU for 5130 questions (estimate, not yet measured). For more
+# GPUs, raise nvidia.com/gpu below: the script passes the pod's GPU count to --num_processes.
+# Set LIMIT (e.g. "20") for a quick smoke run on the first N questions.
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: vsi-bench-llava-next-video-7b-
+ labels:
+  kueue.x-k8s.io/queue-name:  eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 1                    # a retry reuses the cached setup but redoes the evaluation
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   # Any GPU model (A100 40/80 GB, H100, H200): the 7B model in bf16 needs ~17 GB.
+   # H100/H200 nodes don't carry eidf029_node, so that selector is left out.
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   containers:
+   - name: vsi-bench
+     image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+     command: ["/bin/bash", "-c"]
+     args:
+     - |
+       set -euo pipefail
+       step() { echo; echo "================ $* [$(date -u +%H:%M:%S)] ================"; }
+       W=/pvc/vsi-bench
+       REPO=$W/thinking-in-space
+       mkdir -p "$W"
+
+       step "System packages"
+       apt-get update -qq
+       apt-get install -y -qq --no-install-recommends git libgl1 libglib2.0-0 >/dev/null
+
+       step "thinking-in-space @ ${THINKING_COMMIT}"
+       git config --global url."https://github.com/".insteadOf "git@github.com:"
+       [ -d "$REPO/.git" ] || git clone -q "$THINKING_REPO" "$REPO"
+       cd "$REPO"
+       git cat-file -e "${THINKING_COMMIT}^{commit}" 2>/dev/null || git fetch -q origin
+       git checkout -q -f "$THINKING_COMMIT"
+       git submodule update --init --recursive
+       git submodule status
+       sed -i '/^  token: True$/d' lmms_eval/tasks/vsibench/vsibench.yaml
+
+       step "Python env"
+       if [ ! -f "$W/venv/.complete" ]; then
+         rm -rf "$W/venv"
+         python -m venv --system-site-packages "$W/venv"
+         source "$W/venv/bin/activate"
+         printf '%s\n' torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 numpy==1.26.4 \
+           accelerate==0.34.2 huggingface-hub==0.25.2 pyarrow==15.0.2 > "$W/venv/constraints.txt"
+         PIP="pip install -q -c $W/venv/constraints.txt"
+         # README "Installation", in order.
+         (cd transformers && $PIP -e .)
+         $PIP -e .
+         $PIP "s2wrapper@git+https://github.com/bfshi/scaling_on_scales"
+         DS_BUILD_OPS=0 $PIP --no-build-isolation deepspeed \
+           || echo "WARNING: deepspeed did not install; llava_vid inference does not use it"
+         touch "$W/venv/.complete"
+       fi
+       source "$W/venv/bin/activate"
+       python -c "import torch, transformers, accelerate, datasets, decord, lmms_eval; print('torch', torch.__version__, '| transformers', transformers.__version__, '| accelerate', accelerate.__version__, '| datasets', datasets.__version__)"
+
+       step "Weights and VSI-Bench data"
+       # lmms_eval downloads and unzips the videos itself (api/task.py), but skips unzipping
+       # whenever $HF_HOME/vsibench exists, so a cut-off extraction would stick. Do the same
+       # download + unzip here once, with a completion marker, and check every video is there.
+       python -I - <<'PY'
+       import glob, os, shutil, zipfile
+       import datasets
+       from huggingface_hub import snapshot_download
+       for repo in ("lmms-lab/LLaVA-NeXT-Video-7B-Qwen2", "google/siglip-so400m-patch14-384"):
+           print(repo, "->", snapshot_download(repo))
+       data = snapshot_download("nyu-visionx/VSI-Bench", repo_type="dataset", etag_timeout=60)
+       dest = os.path.join(os.environ["HF_HOME"], "vsibench")
+       if not os.path.exists(os.path.join(dest, ".complete")):
+           shutil.rmtree(dest, ignore_errors=True)
+           for z in sorted(glob.glob(os.path.join(data, "**/*.zip"), recursive=True)):
+               print("extracting", os.path.basename(z), flush=True)
+               zipfile.ZipFile(z).extractall(dest)
+           open(os.path.join(dest, ".complete"), "w").close()
+       ds = datasets.load_dataset("nyu-visionx/VSI-Bench", split="test")
+       videos = {f"{d}/{s}.mp4" for d, s in zip(ds["dataset"], ds["scene_name"])}
+       missing = sorted(v for v in videos if not os.path.exists(os.path.join(dest, v)))
+       print(f"{len(ds)} questions over {len(videos)} videos; {len(missing)} videos missing")
+       assert not missing, missing[:10]
+       PY
+
+       step "VSI-Bench: ${MODEL}"
+       nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+       NGPU=$(nvidia-smi -L | wc -l)
+       OUT=$W/runs/$(date -u +%Y%m%dT%H%MZ)-${MODEL}
+       mkdir -p "$OUT"
+       # README "Evaluation"; the script appends /vsibench to --output_path.
+       bash evaluate_all_in_one.sh --model "$MODEL" --num_processes "$NGPU" --benchmark vsibench \
+         --output_path "$OUT" ${LIMIT:+--limit "$LIMIT"} 2>&1 | tee "$OUT/eval.log"
+       echo "results: $OUT/vsibench"
+     env:
+     - name: THINKING_REPO
+       value: https://github.com/leo-bujdei-leonte/thinking-in-space.git
+     - name: THINKING_COMMIT          # = vision-x-nyu/thinking-in-space main on 2026-11-30
+       value: 51e089c3ae69b9435e9489058610f5b3964c56a8
+     - name: MODEL                    # a model key from evaluate_all_in_one.sh
+       value: llava_next_video_7b_qwen2_32f
+     - name: LIMIT                    # "" = all 5130 questions
+       value: ""
+     - name: HF_HOME
+       value: /pvc/vsi-bench/hf
+     - name: PIP_NO_CACHE_DIR
+       value: "1"
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     # The container sees all 124 host CPUs but is limited to 16 (resources below), so
+     # without these PyTorch/OpenMP start ~124 threads and get throttled. Keep = cpu limit.
+     - name: OMP_NUM_THREADS
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     - name: DEBIAN_FRONTEND
+       value: noninteractive
+     resources:
+      requests:
+       cpu: 16
+       memory: '32Gi'
+      limits:
+       cpu: 16
+       memory: '64Gi'
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-ucs-bench
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi
