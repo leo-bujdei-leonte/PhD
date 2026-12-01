@@ -1,5 +1,6 @@
 # Subprojects
 -r ucs-bench/requirements.txt
+-r vsi-bench/requirements.txt
 
 # Dev tools
 ruff

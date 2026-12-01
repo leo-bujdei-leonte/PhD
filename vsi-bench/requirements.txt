@@ -1,0 +1,3 @@
+# inspect_vsibench.py: Tk (bundled with most Python installs) and a GUI build of
+# OpenCV (opencv-python, not opencv-python-headless) to play the videos.
+opencv-python>=4.5

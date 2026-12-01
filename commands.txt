@@ -22,3 +22,6 @@ kubectl delete -y $P
 
 # download from HF
 hf download <org>/<repo> --local-dir <local-dir>
+
+# download from remote
+scp user@remote:path-source path-dest (-r for whole dir)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 import json
 import sys
-import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -142,29 +141,6 @@ def ds(data_dir) -> Dataset:
     d = Dataset(data_dir.root)
     d.gen = Generations(data_dir.gen)
     return d
-
-
-@pytest.fixture(scope="session")
-def tk_session():
-    # One interpreter per session: creating and destroying many tk.Tk() in a
-    # process is flaky (Tcl sometimes fails to find its init scripts again).
-    try:
-        root = tk.Tk()
-    except tk.TclError as e:
-        pytest.skip(f"Tk unavailable: {e}")
-    root.withdraw()
-    yield root
-    root.destroy()
-
-
-@pytest.fixture
-def tk_root(tk_session):
-    """A fresh hidden window per test."""
-    win = tk.Toplevel(tk_session)
-    win.withdraw()
-    yield win
-    win.destroy()
-    tk_session.update()
 
 
 def make_questions(*times: float | None) -> list[Question]:
