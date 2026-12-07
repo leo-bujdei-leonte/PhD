@@ -5,6 +5,7 @@ Usage example:
     python ./vsi-bench/inspect_vsibench.py
     python ./vsi-bench/inspect_vsibench.py --scene scene0251_00
     python ./vsi-bench/inspect_vsibench.py --type route_planning --subset debiased
+    python ./vsi-bench/inspect_vsibench.py vsi-bench/runs/<run> --result wrong
 
 --root is the VSI-Bench dataset (https://huggingface.co/datasets/nyu-visionx/VSI-Bench),
 downloaded with `hf download nyu-visionx/VSI-Bench --repo-type dataset --local-dir
@@ -29,6 +30,18 @@ questions Debiased left out). Double-click one (or --scene) to play its video
 next to its questions: the selected question with its options and the correct
 one highlighted, or its numerical answer. VSI-Bench questions are about the
 whole video and have no timestamps, so playback does not stop at them.
+
+Generations: pass an lmms-eval vsibench log (or the run folder holding it) to
+show a model's answers. Both lmms-eval formats work: <task>.json with a "logs"
+list (thinking-in-space's lmms-eval) and <date>_samples_vsibench.jsonl
+(newer lmms-eval; the model name comes from the <date>_results.json beside it).
+Answers are joined to questions on their id. The scene list then shows the
+model's score per scene and lmms-eval's overall score (the mean over question
+types; rel. direction easy/medium/hard count as one) for the current filter,
+which can also pick the questions the model got right, partly right (numerical
+answers: mean relative accuracy, MRA, between 0 and 1), wrong, or has no answer
+for. The question panel marks the option it picked or shows its number and MRA,
+with its raw output when lmms-eval scored only part of it (the first word).
 
 Frame mode (f, or --frame-mode) shows only the frames a model is given: the 32
 evenly spaced frames, first to last, that lmms-eval's video loaders pick
@@ -135,6 +148,7 @@ class Question:
     options: list[str]  # "A. left", ...; empty for numerical answers
     ground_truth: str  # an option letter, or a number
     pruned: bool | None = None  # left out of VSI-Bench-Debiased (None: unknown)
+    pred: Prediction | None = None  # the model's answer, with a generation file
 
     @classmethod
     def from_json(cls, d: dict[str, Any], pruned_ids: set[int] | None) -> Question:
@@ -190,27 +204,215 @@ def question_order(q: Question) -> tuple[int, int]:
     return i, q.id
 
 
+# --------------------------------------------------------------------------- #
+# Generations (model answers from an lmms-eval run)
+# --------------------------------------------------------------------------- #
+METRICS = ("accuracy", "MRA:.5:.95:.05")  # vsibench's per-question score keys
+RESULTS = ("right", "partial", "wrong", "missing")  # Prediction.verdict, or none
+
+
+def parse_answer(raw: str) -> str:
+    """What lmms-eval's vsibench task scores: the first word, minus a final "."."""
+    return raw.split(" ")[0].rstrip(".").strip()
+
+
+def _to_float(s: str) -> float | None:
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def mra(pred: float, gt: float) -> float:
+    """Mean relative accuracy, as lmms-eval's vsibench computes it.
+
+    The share of thresholds c in .50, .55, ..., .95 with |pred - gt| / gt <= 1 - c.
+    The thresholds repeat np.linspace's arithmetic, because answers often land
+    exactly on one (3 for 4 is a relative error of exactly 0.25).
+    """
+    if gt == 0:
+        return float(pred == 0)
+    step = (0.95 - 0.5) / 9
+    thresholds = [i * step + 0.5 for i in range(9)] + [0.95]
+    rel = abs(pred - gt) / gt
+    return sum(rel <= 1 - c for c in thresholds) / len(thresholds)
+
+
+def score_answer(q: Question, parsed: str) -> float:
+    """lmms-eval's score: exact match for multiple choice, MRA for numbers."""
+    if q.is_mca:
+        return float(parsed.lower() == q.ground_truth.lower())
+    p, gt = _to_float(parsed), _to_float(q.ground_truth)
+    return 0.0 if p is None or gt is None else mra(p, gt)
+
+
+@dataclass
+class Prediction:
+    raw: str  # the model's output
+    parsed: str  # the part lmms-eval scored (parse_answer)
+    score: float | None  # accuracy 0/1 (multiple choice) or MRA 0..1 (numbers)
+    ground_truth: str | None = None  # as the generation file has it
+    prompt: str = ""
+
+    @property
+    def verdict(self) -> str:
+        """ "right" (score 1), "wrong" (0), "partial" or "unscored"."""
+        if self.score is None:
+            return "unscored"
+        if self.score >= 1:
+            return "right"
+        return "wrong" if self.score <= 0 else "partial"
+
+
+def find_generation_file(path: Path) -> Path:
+    """The generation file at path, or the only one in the run folder path."""
+    path = Path(path)
+    if path.is_file():
+        return path
+    if not path.is_dir():
+        raise FileNotFoundError(f"Generation file not found: {path}")
+    hits = sorted(path.rglob("vsibench.json"))
+    hits += sorted(path.rglob("*_samples_vsibench*.jsonl"))
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise FileNotFoundError(
+            f"No vsibench.json or *_samples_vsibench.jsonl under {path}"
+        )
+    listed = "\n  ".join(str(h) for h in hits)
+    raise ValueError(f"Several generation files under {path}, pick one:\n  {listed}")
+
+
+def _pretrained(model_args: str) -> str:
+    """The pretrained=... model of an lmms-eval model_args string ("" if none)."""
+    for arg in model_args.split(","):
+        key, _, value = arg.partition("=")
+        if key.strip() == "pretrained":
+            value = value.strip()
+            # a local checkpoint folder: its name says more than its path
+            return Path(value).name if value.startswith(("/", ".")) else value
+    return ""
+
+
+class Generations:
+    """Model answers from an lmms-eval vsibench run, by question id.
+
+    Reads both log formats: <task>.json with a "logs" list (the lmms-eval in
+    thinking-in-space) and <date>_samples_vsibench.jsonl next to
+    <date>_results.json (newer lmms-eval). Each record's "vsibench_score" (or
+    "doc") holds the question id, the model output and its score.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = find_generation_file(path)
+        text = self.path.read_text(encoding="utf-8")
+        if self.path.suffix == ".jsonl":
+            records = [json.loads(line) for line in text.splitlines() if line.strip()]
+            self.model = self._model_from_results_json()
+        else:
+            d = json.loads(text)
+            if not isinstance(d, dict) or not isinstance(d.get("logs"), list):
+                raise ValueError(f'{self.path} has no "logs" list of samples')
+            records = d["logs"]
+            args = d.get("args") or {}
+            self.model = (
+                args.get("log_samples_suffix")
+                or _pretrained(str(args.get("model_args") or ""))
+                or str(args.get("model") or "")
+            )
+        self.model = self.model or self.path.parent.name
+        self.records: dict[int, dict[str, Any]] = {}
+        for r in records:
+            s = r.get("vsibench_score") or r.get("doc") or {}
+            if isinstance(s, dict) and s.get("id") is not None:
+                self.records[int(s["id"])] = r
+        self.unmatched: list[int] = []  # ids of no dataset question, after attach
+
+    def _model_from_results_json(self) -> str:
+        prefix = self.path.name.split("_samples_")[0]
+        results = self.path.with_name(f"{prefix}_results.json")
+        if not results.is_file():
+            return ""
+        d = json.loads(results.read_text(encoding="utf-8"))
+        config = d.get("config") or {}
+        return str(
+            d.get("model_name") or _pretrained(str(config.get("model_args") or ""))
+        )
+
+    @staticmethod
+    def prediction(q: Question, r: dict[str, Any]) -> Prediction:
+        s = r.get("vsibench_score") or r.get("doc") or {}
+        resps = r.get("filtered_resps") or r.get("resps") or [s.get("prediction")]
+        while isinstance(resps, list):  # resps is a list of lists
+            resps = resps[0] if resps else ""
+        raw = str(resps if resps is not None else "")
+        parsed = parse_answer(raw)
+        score = next((s[m] for m in METRICS if s.get(m) is not None), None)
+        args = r.get("arguments")
+        prompt = r.get("input") or (args[0] if isinstance(args, list) and args else "")
+        gt = s.get("ground_truth", r.get("target"))
+        return Prediction(
+            raw=raw,
+            parsed=parsed,
+            score=float(score) if score is not None else score_answer(q, parsed),
+            ground_truth=None if gt is None else str(gt).strip(),
+            prompt=str(prompt),
+        )
+
+
+def type_scores(qs: list[Question]) -> dict[str, float]:
+    """Mean score per question type, over the questions with a scored answer."""
+    by_type: dict[str, list[float]] = {}
+    for q in qs:
+        if q.pred is not None and q.pred.score is not None:
+            by_type.setdefault(q.qtype, []).append(q.pred.score)
+    return {t: sum(v) / len(v) for t, v in by_type.items()}
+
+
+def overall_score(qs: list[Question]) -> float | None:
+    """lmms-eval's vsibench "overall": the mean over question types of their
+    mean score, with the three relative direction types averaged into one."""
+    per = type_scores(qs)
+    dirs = [
+        per.pop(t) for t in MCA_TYPES if t.startswith("object_rel_dir") and t in per
+    ]
+    if dirs:
+        per["object_rel_direction"] = sum(dirs) / len(dirs)
+    return sum(per.values()) / len(per) if per else None
+
+
+def mean_score(qs: list[Question]) -> float | None:
+    """Plain mean score over the questions with a scored answer."""
+    scores = [q.pred.score for q in qs if q.pred and q.pred.score is not None]
+    return sum(scores) / len(scores) if scores else None
+
+
 @dataclass(frozen=True)
 class Filter:
     source: str | None = None
     qtype: str | None = None
     subset: str = "full"
+    result: str | None = None  # a Prediction.verdict, or "missing"
 
     def keep(self, q: Question) -> bool:
         if self.source and q.source != self.source:
             return False
         if self.qtype and q.qtype != self.qtype:
             return False
-        if self.subset == "debiased":
-            return q.pruned is False
-        if self.subset == "pruned":
-            return q.pruned is True
+        if self.subset == "debiased" and q.pruned is not False:
+            return False
+        if self.subset == "pruned" and q.pruned is not True:
+            return False
+        if self.result:
+            return (q.pred.verdict if q.pred else "missing") == self.result
         return True
 
     def describe(self) -> str:
         parts = [p for p in (self.source, self.qtype) if p]
         if self.subset != "full":
             parts.append(self.subset)
+        if self.result:
+            parts.append(f"model {self.result}")
         return ", ".join(parts)
 
 
@@ -266,6 +468,17 @@ class Dataset:
             self.by_scene.setdefault(q.scene, []).append(q)
             self.source_of.setdefault(q.scene, q.source)
         self.meta = load_meta(meta_dir)
+        self.gen: Generations | None = None
+
+    def attach(self, gen: Generations) -> None:
+        """Give each question its answer in gen (joined on the question id)."""
+        self.gen = gen
+        ids = set()
+        for q in self.questions:
+            ids.add(q.id)
+            r = gen.records.get(q.id)
+            q.pred = None if r is None else gen.prediction(q, r)
+        gen.unmatched = sorted(i for i in gen.records if i not in ids)
 
     def scenes(self) -> list[str]:
         """Scene names, by source dataset then name."""
@@ -313,6 +526,7 @@ class SceneRow:
     n_debiased: int | None
     room_size: float | None
     has_video: bool
+    score: float | None = None  # the model's mean score, with a generation file
 
     @property
     def n_na(self) -> int:
@@ -338,9 +552,15 @@ def scene_rows(ds: Dataset, flt: Filter) -> list[SceneRow]:
                 ),
                 room_size=meta.room_size if meta else None,
                 has_video=ds.video_path(scene).exists(),
+                score=mean_score(qs),
             )
         )
     return rows
+
+
+def pct(score: float | None, digits: int = 1) -> str:
+    """A 0..1 score as a percentage ("-" for none), e.g. "35.7"."""
+    return "-" if score is None else f"{100 * score:.{digits}f}"
 
 
 def fmt_ts(secs: float) -> str:
@@ -370,28 +590,98 @@ def meta_text(q: Question) -> str:
     return text
 
 
-def question_lines(q: Question) -> list[tuple[str, str]]:
+VERDICT_TAGS = {
+    "right": "model_ok",
+    "wrong": "model_bad",
+    "partial": "model_partial",
+    "unscored": "model_none",
+}
+
+
+def model_cell(q: Question) -> tuple[str, str]:
+    """(model column text, row tag) for the question list."""
+    p = q.pred
+    if p is None:
+        return "-", "none"
+    answer = p.parsed or "?"
+    tag = {"right": "ok", "wrong": "bad", "partial": "partial"}.get(p.verdict, "none")
+    if q.is_mca or p.score is None:
+        mark = {"ok": " ✓", "bad": " ✗"}.get(tag, "")
+        return f"{answer}{mark}", tag
+    return f"{answer} ({pct(p.score, 0)}%)", tag
+
+
+def _model_lines(q: Question, p: Prediction, max_raw: int) -> list[tuple[str, str]]:
+    answer = p.parsed or "?"
+    if q.is_mca:
+        verdict = {"right": "correct", "wrong": f"wrong (correct: {q.ground_truth})"}
+        text = f"Model answered {answer}: {verdict.get(p.verdict, 'unscored')}"
+    else:
+        unit = UNITS.get(q.qtype, "")
+        text = f"Model answered {answer}{' ' + unit if unit and p.parsed else ''}: "
+        if p.score is None:
+            text += "unscored"
+        else:
+            text += f"MRA {p.score:.2f}"
+            pred, gt = _to_float(p.parsed), _to_float(q.ground_truth)
+            if pred is not None and gt:
+                text += f", {abs(pred - gt) / gt:.0%} off"
+        text += f" (answer {q.answer_text()})"
+    out = [("\n", ""), (text + "\n", VERDICT_TAGS[p.verdict])]
+    raw = " ".join(p.raw.split())
+    if raw != p.parsed:
+        if len(raw) > max_raw:
+            raw = raw[: max_raw - 3] + "..."
+        out.append((f"raw output: {raw or '(empty)'}\n", "raw"))
+    if p.ground_truth is not None and p.ground_truth != q.ground_truth:
+        note = (
+            f"note: the ground truth is {p.ground_truth} in the generation file "
+            f"but {q.ground_truth} in the dataset\n"
+        )
+        out.append((note, "warn"))
+    return out
+
+
+def question_lines(
+    q: Question, with_model: bool = False, max_raw: int = 300
+) -> list[tuple[str, str]]:
     """The question panel as (text, tag) segments; tags pick colours in the GUI.
 
-    Options are tagged "correct" (the ground truth) or "option"; a numerical
-    answer is one "answer" segment.
+    Options are tagged "correct" (the ground truth), "wrong" (a wrong model
+    pick) or "option"; a numerical answer is one "answer" segment. The model's
+    answer follows if the question has one, or if with_model (a generation
+    file is loaded) a note that it has none.
     """
     out = [(q.question.strip() + "\n", "question")]
-    if not q.is_mca:
+    p = q.pred
+    if q.is_mca:
+        gt = q.ground_truth.upper()
+        picked = p.parsed.upper() if p is not None else None
+        items = q.option_items()
+        for letter, text in items:
+            label = f"{letter}. {text}" if letter else text
+            marks = []
+            if letter and letter == gt:
+                marks.append("correct")
+            if letter and letter == picked:
+                marks.append("model")
+            if "correct" in marks:
+                sym, tag = "✓", "correct"
+            elif marks:
+                sym, tag = "✗", "wrong"
+            else:
+                sym, tag = "", "option"
+            suffix = f"   ← {' + '.join(marks)}" if marks else ""
+            out.append((f"{sym}\t{label}{suffix}\n", tag))
+        if gt not in {letter for letter, _ in items}:
+            note = f"note: the ground truth {q.ground_truth!r} is not an option\n"
+            out.append((note, "warn"))
+    else:
         out.append((f"Answer: {q.answer_text()}\n", "answer"))
-        return out
-    gt = q.ground_truth.upper()
-    items = q.option_items()
-    for letter, text in items:
-        label = f"{letter}. {text}" if letter else text
-        if letter and letter == gt:
-            out.append((f"✓\t{label}   ← correct\n", "correct"))
-        else:
-            out.append((f"\t{label}\n", "option"))
-    if gt not in {letter for letter, _ in items}:
-        out.append(
-            (f"note: the ground truth {q.ground_truth!r} is not an option\n", "warn")
-        )
+    if p is not None:
+        out += _model_lines(q, p, max_raw)
+    elif with_model:
+        out += [("\n", ""), ("Model: no answer for this question\n", "model_none")]
     return out
 
 
@@ -608,7 +898,7 @@ def frame_to_photo(
 # --------------------------------------------------------------------------- #
 # GUI
 # --------------------------------------------------------------------------- #
-GREEN, GREY = "#1a7f37", "#8c959f"
+GREEN, RED, AMBER, GREY = "#1a7f37", "#cf222e", "#9a6700", "#8c959f"
 ALL = "all"
 
 
@@ -647,7 +937,7 @@ class App:
         self._seek_to: int | None = None
         self._tl_x = (0, 1)  # timeline bar x range, set when it is drawn
 
-        root.title("VSI-Bench")
+        self._set_title()
         w = min(1500, root.winfo_screenwidth() - 60)
         h = min(900, root.winfo_screenheight() - 100)
         root.geometry(f"{w}x{h}")
@@ -660,6 +950,14 @@ class App:
         self.picker_tree.focus_set()
 
     # ---- setup ------------------------------------------------------------ #
+    def _set_title(self, scene: str | None = None) -> None:
+        parts = ["VSI-Bench"]
+        if self.ds.gen is not None:
+            parts.append(self.ds.gen.model)
+        if scene is not None:
+            parts.append(scene)
+        self.root.title(" | ".join(parts))
+
     def _init_style(self) -> None:
         fam = tkfont.nametofont("TkDefaultFont").actual("family")
         self.f_title = (fam, 13, "bold")
@@ -719,20 +1017,44 @@ class App:
             info += "   |   no pruned_ids.txt: no Debiased subset"
         if not ds.meta:
             info += "   |   no scene meta info"
-        ttk.Label(f, text=info, style="Small.TLabel").pack(anchor="w", pady=(2, 8))
+        ttk.Label(f, text=info, style="Small.TLabel").pack(anchor="w", pady=(2, 0))
+        gen = ds.gen
+        if gen is not None:
+            qs = ds.questions
+            n = sum(q.pred is not None for q in qs)
+            text = f"model {gen.model}   |   answers to {n}/{len(qs)} questions"
+            if gen.unmatched:
+                text += f" ({len(gen.unmatched)} more match no question)"
+            text += f"   |   lmms-eval overall {pct(overall_score(qs))}"
+            if ds.has_pruned:
+                debiased = [q for q in qs if q.pruned is False]
+                text += f", Debiased {pct(overall_score(debiased))}"
+            ttk.Label(f, text=text, font=self.f_bold).pack(anchor="w", pady=(6, 0))
+            ttk.Label(f, text=str(gen.path), style="Small.TLabel").pack(anchor="w")
+        ttk.Frame(f, height=8).pack()
 
         bar = ttk.Frame(f)
         bar.pack(fill="x", pady=(0, 6))
         counts = ds.type_counts()
+        scores = type_scores(ds.questions)
         types = list(QUESTION_TYPES)
         types += sorted(t for t in counts if t not in QUESTION_TYPES)
+
+        def type_label(t: str) -> str:
+            label = f"{t} ({counts[t]})"
+            return f"{label}  {pct(scores[t])}" if t in scores else label
+
         self._choices: dict[str, dict[str, str | None]] = {
             "source": {ALL: None, **{s: s for s in SOURCES}},
-            "type": {ALL: None, **{f"{t} ({counts[t]})": t for t in types}},
+            "type": {ALL: None, **{type_label(t): t for t in types}},
             "subset": {s: s for s in SUBSETS},
         }
+        boxes = [("source", 14), ("type", 42), ("subset", 10)]
+        if gen is not None:
+            self._choices["model"] = {ALL: None, **{r: r for r in RESULTS}}
+            boxes.append(("model", 10))
         self._vars: dict[str, tk.StringVar] = {}
-        for name, width in (("source", 14), ("type", 36), ("subset", 10)):
+        for name, width in boxes:
             ttk.Label(bar, text=f"{name} ").pack(side="left")
             var = tk.StringVar(master=self.root)
             box = ttk.Combobox(
@@ -759,7 +1081,9 @@ class App:
         )
         body = ttk.Frame(f)
         body.pack(fill="both", expand=True)
-        cols = ("source", "questions", "choice", "numerical", "debiased", "room m²", "video")  # fmt: skip
+        cols: tuple[str, ...] = ("source", "questions", "choice", "numerical", "debiased", "room m²", "video")  # fmt: skip
+        if gen is not None:
+            cols += ("model %",)
         tree = ttk.Treeview(
             body, columns=cols, show="tree headings", selectmode="browse"
         )
@@ -802,6 +1126,8 @@ class App:
             info += f" of {n_all} questions ({self.flt.describe()})"
         else:
             info += " questions"
+        if self.ds.gen is not None:
+            info += f"   |   model {pct(mean_score(self.questions), 0)}%"
         ttk.Label(top, text=info, style="Small.TLabel").pack(side="left")
         ttk.Button(
             top,
@@ -908,6 +1234,14 @@ class App:
             "correct", foreground="#116329", background="#dafbe1", **opt
         )
         self.text.tag_configure("answer", foreground=GREEN, font=self.f_bold)
+        self.text.tag_configure(
+            "wrong", foreground="#82071e", background="#ffebe9", **opt
+        )
+        self.text.tag_configure("model_ok", foreground=GREEN, font=self.f_bold)
+        self.text.tag_configure("model_bad", foreground=RED, font=self.f_bold)
+        self.text.tag_configure("model_partial", foreground=AMBER, font=self.f_bold)
+        self.text.tag_configure("model_none", foreground=GREY, font=self.f_bold)
+        self.text.tag_configure("raw", foreground="#57606a")
         self.text.tag_configure("warn", foreground="#9a6700")
         self.text.tag_configure(
             "section", font=self.f_bold, foreground="#57606a", spacing1=14
@@ -929,24 +1263,35 @@ class App:
 
         qf = ttk.Frame(right)
         qf.grid(row=4, column=0, sticky="nsew")
-        cols = ("type", "answer", "question")
+        with_model = self.ds.gen is not None
+        widths = {"type": 104, "answer": 64}
+        if with_model:
+            widths["model"] = 72
+        cols = (*widths, "question")
         qt = ttk.Treeview(
             qf, columns=cols, show="tree headings", selectmode="browse", takefocus=False
         )
         qt.heading("#0", text="#")
         qt.column("#0", width=40, stretch=False, anchor="e")
-        for col, w in zip(cols[:2], (104, 64)):
+        for col, w in widths.items():
             qt.heading(col, text=col)
             qt.column(col, width=w, stretch=False, anchor="center")
         qt.heading("question", text="question", anchor="w")
-        qt.column("question", width=260, stretch=True)
+        qt.column("question", width=200, stretch=True)
         for i, q in enumerate(self.questions):
+            model, tag = model_cell(q)
             values = (
                 TYPE_LABELS.get(q.qtype, q.qtype),
                 q.answer_text(),
+                *((model,) if with_model else ()),
                 " ".join(q.question.split()),
             )
-            qt.insert("", "end", iid=str(i), text=str(i + 1), values=values)
+            tags = (tag,) if with_model else ()
+            qt.insert("", "end", iid=str(i), text=str(i + 1), values=values, tags=tags)
+        qt.tag_configure("ok", foreground=GREEN)
+        qt.tag_configure("bad", foreground=RED)
+        qt.tag_configure("partial", foreground=AMBER)
+        qt.tag_configure("none", foreground=GREY)
         sb = ttk.Scrollbar(qf, orient="vertical", command=qt.yview)
         qt.configure(yscrollcommand=sb.set)
         qt.pack(side="left", fill="both", expand=True)
@@ -963,17 +1308,25 @@ class App:
             ("source", flt.source),
             ("type", flt.qtype),
             ("subset", flt.subset),
+            ("model", flt.result),
         ):
+            if name not in self._vars:  # no model filter without generations
+                continue
             shown = [k for k, v in self._choices[name].items() if v == value]
             self._vars[name].set(shown[0] if shown else ALL)
         self.refresh_rows()
 
     def _on_filter(self) -> None:
-        source, qtype, subset = (
-            self._choices[n].get(self._vars[n].get())
-            for n in ("source", "type", "subset")
+        def chosen(name: str) -> str | None:
+            var = self._vars.get(name)
+            return None if var is None else self._choices[name].get(var.get())
+
+        self.flt = Filter(
+            chosen("source"),
+            chosen("type"),
+            chosen("subset") or "full",
+            chosen("model"),
         )
-        self.flt = Filter(source, qtype, subset or "full")
         self.refresh_rows()
         self.picker_tree.focus_set()
 
@@ -996,14 +1349,19 @@ class App:
                     "-" if r.n_debiased is None else r.n_debiased,
                     "-" if r.room_size is None else f"{r.room_size:.1f}",
                     "ok" if r.has_video else "missing",
-                ),
+                )
+                + ((pct(r.score, 0),) if self.ds.gen is not None else ()),
                 tags=() if r.has_video else ("missing",),
             )
         keep = [s for s in selected if tree.exists(s)]
         if keep or self.rows:
             self._select_row(keep[0] if keep else self.rows[0].scene)
         n = sum(r.n_questions for r in self.rows)
-        self.count_lbl.configure(text=f"{len(self.rows)} scenes, {n} questions")
+        text = f"{len(self.rows)} scenes, {n} questions"
+        if self.ds.gen is not None:
+            shown = [q for q in self.ds.questions if self.flt.keep(q)]
+            text += f", overall {pct(overall_score(shown))}"
+        self.count_lbl.configure(text=text)
 
     def _select_row(self, scene: str) -> None:
         tree = self.picker_tree
@@ -1040,7 +1398,7 @@ class App:
         self.picker.pack_forget()
         self.player = self._build_player()
         self.player.pack(fill="both", expand=True)
-        self.root.title(f"VSI-Bench | {scene}")
+        self._set_title(scene)
         self.root.focus_set()  # keys go to the player, not the hidden scene list
         self.root.update_idletasks()
         self._update_panel()
@@ -1063,7 +1421,7 @@ class App:
             self.player = None
         if not self.picker.winfo_ismapped():
             self.picker.pack(fill="both", expand=True)
-        self.root.title("VSI-Bench")
+        self._set_title()
         if scene is not None:
             self._select_row(scene)
         self.picker_tree.focus_set()
@@ -1228,7 +1586,7 @@ class App:
                 text=f"Question {i + 1}/{len(self.questions)}", foreground=""
             )
             self.q_meta.configure(text=meta_text(q))
-            lines = question_lines(q)
+            lines = question_lines(q, with_model=self.ds.gen is not None)
         if self.scene is not None:
             lines += scene_lines(self.ds.meta.get(self.scene))
         t = self.text
@@ -1274,6 +1632,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument(
+        "gen",
+        nargs="?",
+        type=Path,
+        help=(
+            "model answers to show: an lmms-eval vsibench.json or "
+            "*_samples_vsibench.jsonl, or a run folder holding one"
+        ),
+    )
+    ap.add_argument(
         "--root",
         type=Path,
         default=DEFAULT_ROOT,
@@ -1300,6 +1667,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--result",
+        choices=RESULTS,
+        help="with generations: only questions the model got right / partly right "
+        "(numbers) / wrong, or has no answer for",
+    )
+    ap.add_argument(
         "--frame-mode",
         action="store_true",
         help="start showing only the frames a model gets (toggle with f)",
@@ -1323,7 +1696,11 @@ def positive_int(s: str) -> int:
 def load(args: argparse.Namespace) -> tuple[Dataset, Filter, str | None]:
     """The dataset, the initial filter and the scene to open (if any)."""
     ds = Dataset(args.root, args.meta)
-    flt = Filter(args.source, args.qtype, args.subset)
+    if args.gen is not None:
+        ds.attach(Generations(args.gen))
+    elif args.result:
+        raise ValueError("--result needs a generation file")
+    flt = Filter(args.source, args.qtype, args.subset, args.result)
     if flt.subset != "full" and not ds.has_pruned:
         raise FileNotFoundError(
             f"--subset {flt.subset} needs {ds.root / 'pruned_ids.txt'}"

@@ -847,3 +847,380 @@ def test_parse_args_frame_options():
     assert (args.frame_mode, args.frames) == (True, 16)
     with pytest.raises(SystemExit):
         iv.parse_args(["--frames", "0"])
+
+
+# --------------------------------------------------------------------------- #
+# Generations
+# --------------------------------------------------------------------------- #
+ANSWERS = {  # question id -> raw model output (3 has none; 999 is no question)
+    0: "3",  # gt 4: MRA 0.6, exactly on a threshold
+    1: "A. left",  # gt B
+    2: "26.4",  # gt 26.4
+    4: "C",  # gt C
+    6: "B.",  # gt A
+    9: "two",  # gt 2: not a number
+    999: "A",
+}
+
+
+def gen_record(qid: int, raw: str, new_format: bool) -> dict:
+    r = next((r for r in ROWS if r["id"] == qid), None) or row(
+        qid, "scannet", "nowhere", "route_planning", "?", "A", ["A. a"]
+    )
+    q = Question.from_json(r, None)
+    metric = "accuracy" if q.is_mca else "MRA:.5:.95:.05"
+    score = dict(
+        r, prediction=raw, **{metric: iv.score_answer(q, iv.parse_answer(raw))}
+    )
+    if new_format:
+        return {
+            "doc_id": qid,
+            "target": r["ground_truth"],
+            "filtered_resps": [raw],
+            "vsibench_score": score,
+            "input": f"prompt {qid}",
+        }
+    return {
+        "doc_id": qid,
+        "doc": score,
+        "target": r["ground_truth"],
+        "arguments": [f"prompt {qid}", {"max_new_tokens": 16}, qid, "vsibench", "test"],
+        "resps": [[raw]],
+        "filtered_resps": [raw],
+        "vsibench_score": score,
+    }
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory) -> SimpleNamespace:
+    """A run folder in each lmms-eval log format."""
+    base = tmp_path_factory.mktemp("runs")
+    old = base / "run-old" / "vsibench" / "1130_1737_model_args_ae5b93"
+    old.mkdir(parents=True)
+    log = {
+        "args": {
+            "model": "llava_vid",
+            "model_args": "pretrained=lmms-lab/Some-Model,max_frames_num=32",
+            "log_samples_suffix": "my_model_32f",
+        },
+        "logs": [gen_record(i, raw, False) for i, raw in ANSWERS.items()],
+    }
+    (old / "vsibench.json").write_text(json.dumps(log), encoding="utf-8")
+    (old / "results.json").write_text("{}")
+    new = base / "run-new" / "vsibench" / "org__Model"
+    new.mkdir(parents=True)
+    lines = [json.dumps(gen_record(i, raw, True)) for i, raw in ANSWERS.items()]
+    (new / "20261201_090838_samples_vsibench.jsonl").write_text("\n".join(lines))
+    results = {"model_name": "org/Model", "config": {"model_args": "x=1"}}
+    (new / "20261201_090838_results.json").write_text(json.dumps(results))
+    return SimpleNamespace(
+        old=old / "vsibench.json",
+        new=new / "20261201_090838_samples_vsibench.jsonl",
+        old_run=base / "run-old",
+        base=base,
+    )
+
+
+@pytest.fixture
+def gds(ds, runs) -> Dataset:
+    """The dataset with the old-format answers attached."""
+    ds.attach(iv.Generations(runs.old))
+    return ds
+
+
+def qid(ds: Dataset, i: int) -> Question:
+    return next(q for q in ds.questions if q.id == i)
+
+
+def test_parse_answer():
+    assert iv.parse_answer("A. left") == "A"
+    assert iv.parse_answer("B.") == "B"
+    assert iv.parse_answer("26.4 m") == "26.4"
+    assert iv.parse_answer("The answer is C.") == "The"
+    assert iv.parse_answer("") == ""
+
+
+def test_mra_matches_lmms_eval():
+    np = pytest.importorskip("numpy")
+
+    def lmms_eval_mra(pred: float, target: float) -> float:  # its utils.py
+        start, end, interval = 0.5, 0.95, 0.05
+        conf = np.linspace(start, end, int((end - start) / interval + 2))
+        return float((abs(pred - target) / target <= 1 - conf).mean())
+
+    assert iv.mra(3, 4) == 0.6
+    assert iv.mra(4, 4) == 1.0
+    assert iv.mra(8, 4) == 0.0
+    assert iv.mra(0, 0) == 1.0
+    for gt in (1, 2, 2.9, 4, 10, 26.4, 173):
+        for i in range(400):
+            pred = i * gt / 100
+            assert iv.mra(pred, gt) == lmms_eval_mra(pred, gt), (pred, gt)
+
+
+def test_score_answer(ds):
+    mca = qid(ds, 4)  # gt C
+    assert iv.score_answer(mca, "C") == iv.score_answer(mca, "c") == 1.0
+    assert iv.score_answer(mca, "C.") == 0.0  # lmms-eval strips the "." first
+    na = qid(ds, 0)  # gt 4
+    assert iv.score_answer(na, "3") == 0.6
+    assert iv.score_answer(na, "three") == 0.0
+
+
+@pytest.mark.parametrize("fmt", ["old", "new"])
+def test_generations_formats(runs, fmt):
+    gen = iv.Generations(getattr(runs, fmt))
+    assert gen.model == {"old": "my_model_32f", "new": "org/Model"}[fmt]
+    assert sorted(gen.records) == sorted(ANSWERS)
+    q = Question.from_json(ROWS[1], None)
+    p = gen.prediction(q, gen.records[1])
+    assert (p.raw, p.parsed, p.score, p.verdict) == ("A. left", "A", 0.0, "wrong")
+    assert (p.ground_truth, p.prompt) == ("B", "prompt 1")
+
+
+def test_generations_model_name_fallbacks(runs, tmp_path):
+    d = json.loads(runs.old.read_text(encoding="utf-8"))
+    del d["args"]["log_samples_suffix"]
+    p = tmp_path / "a" / "vsibench.json"
+    p.parent.mkdir()
+    p.write_text(json.dumps(d))
+    assert iv.Generations(p).model == "lmms-lab/Some-Model"
+    d["args"]["model_args"] = "pretrained=/pvc/models/Local-8B,max_frames_num=32"
+    p.write_text(json.dumps(d))
+    assert iv.Generations(p).model == "Local-8B"
+    shutil.copy(runs.new, tmp_path / "x_samples_vsibench.jsonl")  # no results.json
+    assert iv.Generations(tmp_path / "x_samples_vsibench.jsonl").model == tmp_path.name
+
+
+def test_find_generation_file(runs, tmp_path):
+    assert iv.find_generation_file(runs.old_run) == runs.old
+    assert iv.find_generation_file(runs.new) == runs.new
+    with pytest.raises(ValueError, match="Several"):
+        iv.find_generation_file(runs.base)
+    with pytest.raises(FileNotFoundError, match="No vsibench.json"):
+        iv.find_generation_file(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        iv.find_generation_file(tmp_path / "nope.json")
+
+
+def test_generations_without_logs(tmp_path):
+    p = tmp_path / "vsibench.json"
+    p.write_text(json.dumps({"results": {}}))
+    with pytest.raises(ValueError, match="logs"):
+        iv.Generations(p)
+
+
+def test_attach(gds):
+    assert gds.gen is not None and gds.gen.unmatched == [999]
+    scores = {q.id: q.pred.score if q.pred else None for q in gds.questions}
+    assert scores == {0: 0.6, 1: 0.0, 2: 1.0, 3: None, 4: 1.0, 6: 0.0, 9: 0.0}
+    verdicts = {q.id: q.pred.verdict for q in gds.questions if q.pred}
+    assert verdicts[0] == "partial" and verdicts[2] == "right"
+
+
+def test_stored_scores_win_and_missing_ones_are_computed(ds):
+    q = qid(ds, 4)  # gt C
+    r = gen_record(4, "D", False)
+    r["vsibench_score"]["accuracy"] = 1.0  # what the run's own scorer said
+    assert iv.Generations.prediction(q, r).score == 1.0
+    del r["vsibench_score"]["accuracy"]  # (the same dict as r["doc"])
+    assert iv.Generations.prediction(q, r).score == 0.0
+
+
+def test_scores(gds):
+    qs = gds.questions
+    assert iv.type_scores(qs) == {
+        "object_counting": pytest.approx(0.3),
+        "room_size_estimation": 1.0,
+        "object_rel_direction_easy": 0.0,
+        "route_planning": 1.0,
+        "obj_appearance_order": 0.0,
+    }
+    assert iv.overall_score(qs) == pytest.approx(0.46)
+    assert iv.mean_score(qs) == pytest.approx(2.6 / 6)
+    assert iv.overall_score([q for q in qs if q.pruned is False]) == pytest.approx(
+        2.3 / 3
+    )
+    assert iv.overall_score([]) is None and iv.mean_score([]) is None
+
+
+def test_overall_averages_the_relative_directions_first():
+    def q(t: str, score: float) -> Question:
+        p = iv.Prediction("x", "x", score)
+        return Question(0, "s", "x", t, "?", ["A. a"], "A", pred=p)
+
+    qs = [
+        q("object_rel_direction_easy", 1.0),
+        q("object_rel_direction_medium", 0.0),
+        q("object_rel_direction_hard", 0.5),
+        q("object_counting", 1.0),
+    ]
+    assert iv.overall_score(qs) == pytest.approx(0.75)  # not the 0.625 of 4 types
+
+
+def test_filter_by_result(gds):
+    def ids(result: str) -> list[int]:
+        return sorted(q.id for q in gds.questions if Filter(result=result).keep(q))
+
+    assert ids("right") == [2, 4]
+    assert ids("partial") == [0]
+    assert ids("wrong") == [1, 6, 9]
+    assert ids("missing") == [3]
+    assert Filter(qtype="object_counting", result="wrong").describe() == (
+        "object_counting, model wrong"
+    )
+
+
+def test_scene_rows_score(gds, ds):
+    rows = {r.scene: r for r in iv.scene_rows(gds, Filter())}
+    assert rows["41069025"].score == pytest.approx(1.6 / 3)
+    assert rows["scene0251_00"].score == 1.0  # its other question has no answer
+    wrong = iv.scene_rows(gds, Filter(result="wrong"))
+    assert [r.scene for r in wrong] == ["41069025", "41069043", "45b0dac5e3"]
+    assert iv.pct(None) == "-" and iv.pct(0.4567) == "45.7" and iv.pct(1, 0) == "100"
+
+
+def test_model_cell(gds):
+    cells = {q.id: iv.model_cell(q) for q in gds.questions}
+    assert cells == {
+        0: ("3 (60%)", "partial"),
+        1: ("A ✗", "bad"),
+        2: ("26.4 (100%)", "ok"),
+        3: ("-", "none"),
+        4: ("C ✓", "ok"),
+        6: ("B ✗", "bad"),
+        9: ("two (0%)", "bad"),
+    }
+
+
+def test_question_lines_model_wrong_choice(gds):
+    lines = iv.question_lines(qid(gds, 1), with_model=True)  # gt B, model A
+    assert lines[1:] == [
+        ("✗\tA. left   ← model\n", "wrong"),
+        ("✓\tB. right   ← correct\n", "correct"),
+        ("\n", ""),
+        ("Model answered A: wrong (correct: B)\n", "model_bad"),
+        ("raw output: A. left\n", "raw"),
+    ]
+
+
+def test_question_lines_model_right_choice(gds):
+    lines = iv.question_lines(qid(gds, 4))
+    assert ("✓\tC. Turn Left, Turn Right   ← correct + model\n", "correct") in lines
+    assert lines[-1] == ("Model answered C: correct\n", "model_ok")
+    assert not any(tag in ("raw", "wrong") for _, tag in lines)
+
+
+def test_question_lines_model_numbers(gds):
+    assert iv.question_lines(qid(gds, 0))[-1] == (
+        "Model answered 3: MRA 0.60, 25% off (answer 4)\n",
+        "model_partial",
+    )
+    assert iv.question_lines(qid(gds, 2))[-1] == (
+        "Model answered 26.4 m²: MRA 1.00, 0% off (answer 26.4 m²)\n",
+        "model_ok",
+    )
+    assert iv.question_lines(qid(gds, 9))[-1] == (
+        "Model answered two: MRA 0.00 (answer 2)\n",
+        "model_bad",
+    )
+
+
+def test_question_lines_without_an_answer(gds):
+    q = qid(gds, 3)
+    assert iv.question_lines(q)[-1][1] == "answer"  # no generation file: as before
+    assert iv.question_lines(q, with_model=True)[-1] == (
+        "Model: no answer for this question\n",
+        "model_none",
+    )
+
+
+def test_question_lines_flags_ground_truth_mismatch_and_long_raw(ds):
+    q = qid(ds, 4)  # gt C
+    q.pred = iv.Prediction("x" * 500, "x" * 500, None, ground_truth="B")
+    lines = iv.question_lines(q, max_raw=50)
+    assert ("Model answered " + "x" * 500 + ": unscored\n", "model_none") in lines
+    assert not any(tag == "raw" for _, tag in lines)  # raw == parsed
+    q.pred = iv.Prediction("x " + "y" * 500, "x", 0.0, ground_truth="B")
+    lines = iv.question_lines(q, max_raw=50)
+    raw = next(t for t, tag in lines if tag == "raw")
+    assert raw.endswith("...\n") and len(raw) == len("raw output: ") + 50 + 1
+    assert any(tag == "warn" and "B in the generation file" in t for t, tag in lines)
+
+
+def label_texts(widget) -> list[str]:
+    out = []
+    for w in widget.winfo_children():
+        if w.winfo_class() == "TLabel":
+            out.append(str(w.cget("text")))
+        out += label_texts(w)
+    return out
+
+
+def test_app_with_generations(tk_root, gds):
+    a = iv.App(tk_root, gds)
+    try:
+        assert "my_model_32f" in tk_root.title()
+        texts = label_texts(a.picker)
+        assert any(
+            t.startswith("model my_model_32f   |   answers to 6/7 questions")
+            and "(1 more match no question)" in t
+            and "lmms-eval overall 46.0, Debiased 76.7" in t
+            for t in texts
+        ), texts
+        assert a.count_lbl.cget("text") == "4 scenes, 7 questions, overall 46.0"
+        assert row_values(a, "41069025")[-1] == "53"
+        assert "route_planning (1)  100.0" in a._choices["type"]
+
+        a._vars["model"].set("wrong")
+        a._on_filter()
+        assert a.flt == Filter(result="wrong")
+        assert a.picker_tree.get_children() == ("41069025", "41069043", "45b0dac5e3")
+        a.set_filter(Filter(result="partial"))
+        assert a._vars["model"].get() == "partial"
+        assert a.picker_tree.get_children() == ("41069025",)
+
+        a.set_filter(Filter())
+        a.open_scene("41069025")
+        assert tk_root.title() == "VSI-Bench | my_model_32f | 41069025"
+        assert "model 53%" in " ".join(label_texts(a.player))
+        rows = [a.qtree.item(i) for i in a.qtree.get_children()]
+        assert [r["values"][2] for r in rows] == ["3 (60%)", "26.4 (100%)", "A ✗"]
+        assert [r["tags"] for r in rows] == [["partial"], ["ok"], ["bad"]]
+        assert "Model answered 3: MRA 0.60, 25% off (answer 4)" in panel_text(a)
+        a.browse(2)
+        assert "Model answered A: wrong (correct: B)" in panel_text(a)
+        assert "Scene" in panel_text(a)  # the meta info still follows
+    finally:
+        a.close_scene()
+
+
+def test_app_without_generations_has_no_model_parts(tk_root, ds):
+    a = iv.App(tk_root, ds)
+    try:
+        assert "model" not in a._vars and tk_root.title() == "VSI-Bench"
+        a.open_scene("41069025")
+        assert len(a.qtree["columns"]) == 3
+        assert "Model" not in panel_text(a)
+    finally:
+        a.close_scene()
+
+
+def test_load_with_generations(data_dir, runs):
+    args = iv.parse_args(
+        [str(runs.old_run), "--root", str(data_dir.root), "--result", "wrong"]
+    )
+    ds, flt, _ = iv.load(args)
+    assert ds.gen is not None and ds.gen.path == runs.old
+    assert flt == Filter(result="wrong")
+    assert iv.parse_args([]).gen is None
+
+
+def test_load_generation_errors(data_dir, runs, tmp_path):
+    root = ["--root", str(data_dir.root)]
+    with pytest.raises(ValueError, match="needs a generation file"):
+        iv.load(iv.parse_args([*root, "--result", "wrong"]))
+    with pytest.raises(SystemExit, match="not found"):
+        iv.main([str(tmp_path / "nope.json"), *root])
+    with pytest.raises(SystemExit, match="Several"):
+        iv.main([str(runs.base), *root])
