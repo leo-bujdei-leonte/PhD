@@ -4,7 +4,7 @@
 
 Jobs run on the EIDF GPU service (Kubernetes + Kueue), namespace `eidf029ns`, queue
 `eidf029ns-user-queue`. Login and basic commands are in `commands.txt`; job manifests are
-in `eidf-jobs/`, `ucs-bench/k8s/` and `vsi-bench/k8s/`. Notes below were learned running UCS-Bench in
+in `eidf-jobs/`, `ucs-bench/k8s/`, `vsi-bench/k8s/` and `avp/k8s/`. Notes below were learned running UCS-Bench in
 November 2026.
 
 ### Submitting jobs
@@ -31,6 +31,11 @@ November 2026.
   yet get `FailedCreate ... exceeded quota` for its pod; it starts on its own once GPUs free.
 - CPU-only jobs (no GPU request) land in Kueue's `default-flavor`, whose CPU quota is small
   and shared: request 500m, not 1+ CPU, or the job stays suspended.
+- Writing fast (~150 MB/s) to the CephFS PVC from a pod with a small memory limit gets it
+  OOM-killed (exit 137): dirty page cache counts against the limit. Seen 2026-12-06 with
+  `hf_hub_download` at 8 and 12 Gi limits. Fsync and `posix_fadvise(DONTNEED)` every few hundred MB
+  (`FlushingWriter` in `avp/k8s/scripts/prepare_data.py`).
+- `backoffLimit: 4` was reset to 0 on admission (2026-12-06); 2 is kept.
 - Kueue's reason for a pending job is on the Workload, not the Job:
   `kubectl get workload <name> -o jsonpath='{.status.conditions}'`.
 - Users cannot read ClusterQueues, ResourceFlavors or nodes.
@@ -65,6 +70,25 @@ November 2026.
   `ucs-bench/k8s/scripts/build_edges.patch`), the venv, HF cache and run outputs
   (`/pvc/runs/<run>/`). VSI-Bench jobs keep their repo, venv, HF cache and runs under
   `/pvc/vsi-bench/` on the same PVC.
+- AVP (ActiveVideoPerception) jobs use their own PVC `s2992811-avp` (800 Gi): videos in
+  `/pvc/data/<Bench>/`, runs in `/pvc/runs/<run>/`; layout in `avp/k8s/pvc.yaml`, how to run
+  in `avp/k8s/eval.yaml`. AVP calls Gemini; `avp/k8s/scripts/avp_local.py` swaps in a local
+  Qwen3-VL served by vLLM 0.11.0 (the last image on CUDA 12.8, which the nodes' 570 driver runs).
+  vLLM's startup profiling underestimated Qwen3-VL's vision-encoder peak on 512-frame videos:
+  at `gpu_memory_utilization` 0.90 an A100-40GB ran out of memory and the engine died while the
+  HTTP server stayed up. `serve_qwen3vl.py` now leaves 10 GiB free (`GPU_HEADROOM_GIB`) and exits
+  if the engine dies.
+- vLLM 0.11's engine process leaks host memory with multimodal requests and prefix caching on:
+  finished requests stay in a reference cycle with their video/image tensors until Python's full
+  GC runs, which is rare (vllm-project/vllm#28726, fixed upstream in v0.16). 512-frame requests
+  grew it to 85 GB in 40 min and pods were OOM-killed (2026-12-07). `serve_qwen3vl.py` runs
+  `gc.collect()` in the engine process every 30 s (`GC_PERIOD`) and logs its RSS ("gc-ticker").
+- vLLM 0.11's multimodal processor cache broke on many-image requests (EgoMemReason, 256 images
+  x 4 clients): the engine's input thread died on "AssertionError: Expected a cached item for
+  mm_hash", the process stayed up, and every later request hung. The GPU idled 45 min and the
+  cluster cut the job (deadline edited down, 2026-12-07). `serve_qwen3vl.py` now turns that cache
+  off (`MM_PROCESSOR_CACHE_GB=0`; prefix caching still works) and exits if requests are in flight
+  with none finished for `STALL_TIMEOUT` (900 s), so the Job retries and resumes.
 - To copy files out, use any running pod that mounts the PVC, or start
   `ucs-bench/k8s/pvc-shell.yaml` (instructions in its header). Use `kubectl cp` or stream
   `kubectl exec <pod> -- tar -cf - ... | tar -xf -`. Use `kubectl exec -i` when piping stdin.

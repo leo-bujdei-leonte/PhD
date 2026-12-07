@@ -1,0 +1,204 @@
+# VSI-Bench evaluation of nyu-visionx/Cambrian-S-7B with the authors' own evaluation code,
+# following cambrian-s/lmms-eval/README.md ("Setup", then "Evaluation > Cambrian-S"):
+#   cd cambrian-s/lmms-eval
+#   bash evaluate_all_in_one.sh --model cambrians --benchmark vsibench --num_frames 128 \
+#     --pretrained nyu-visionx/Cambrian-S-7B --miv_token_len 64 --si_token_len 729
+# i.e. 128 uniformly sampled frames at 64 tokens each, greedy decoding. Its vsibench task
+# matches thinking-in-space's (same dataset, prompts and scoring; only formatting differs).
+#
+# Cambrian-S needs its own repo and Python env, which sit beside the thinking-in-space ones on
+# the UCS-Bench PVC; the weights cache and the extracted videos are shared with the other jobs:
+#   /pvc/vsi-bench/cambrian-s          repo @ CAMBRIAN_COMMIT (runs from its lmms-eval/ folder)
+#   /pvc/vsi-bench/venv-cambrian-s     Python env (the image's torch via system site-packages)
+#   /pvc/vsi-bench/hf                  HF_HOME, shared: weights, VSI-Bench, videos in hf/vsibench/
+#   /pvc/vsi-bench/runs/<UTC time>-<model>/   eval.log + lmms_eval output (vsibench/...)
+# The script differs from the thinking-in-space manifests here (other repo, other env), except
+# for the "Weights and VSI-Bench data" step, which is the same. Several Cambrian-S jobs can be
+# queued at once: a lock directory makes the repo/env setup run one job at a time.
+#
+#   kubectl create -f PhD/vsi-bench/k8s/cambrian-s-7b.yaml
+#   kubectl logs -f job/<name>
+# Smoke run on the first 20 questions (sets LIMIT, the env var below):
+#   sed '/name: LIMIT/{n;s/value: ""/value: "20"/}' PhD/vsi-bench/k8s/cambrian-s-7b.yaml | kubectl create -f -
+# Copy results out with PhD/ucs-bench/k8s/pvc-shell.yaml (same PVC).
+#
+# Departures from the README, all needed to run it here:
+# - Python 3.11 from the pytorch image, not conda 3.10. The README installs cambrian (which pins
+#   transformers 4.37, accelerate 0.23, torchtext 0.18 -> torch 2.3, ...) and then lmms-eval
+#   (torch 2.5.1, transformers 4.39.2, accelerate 0.34.2, ...), whose pins win. This does the
+#   same, but skips torchtext, which would only pull in torch 2.3 for lmms-eval to replace; the
+#   evaluation never imports it.
+# - flash-attn (README: "recommended") is not installed: cambrian's load_pretrained_model only
+#   asks for FlashAttention-2 with use_flash_attn=True, which the lmms-eval wrapper never passes,
+#   so the model runs with PyTorch SDPA either way.
+# - vsibench.yaml passes token=True to datasets.load_dataset, which fails without a stored
+#   Hugging Face login; the dataset is public, so the line is dropped.
+# - lmms_eval has no resume, so a retried pod reruns the whole evaluation (setup is cached).
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: vsi-bench-cambrian-s-7b-
+ labels:
+  kueue.x-k8s.io/queue-name:  eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 1                    # a retry reuses the cached setup but redoes the evaluation
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   # Any GPU model (A100 40/80 GB, H100, H200): the 7B model in fp16 needs ~17 GB, plus ~8k
+   # visual tokens per question. H100/H200 nodes don't carry eidf029_node, so that selector is left out.
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   containers:
+   - name: vsi-bench
+     image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime   # torch 2.5.1 = lmms-eval's pin
+     command: ["/bin/bash", "-c"]
+     args:
+     - |
+       set -euo pipefail
+       step() { echo; echo "================ $* [$(date -u +%H:%M:%S)] ================"; }
+       W=/pvc/vsi-bench
+       REPO=$W/cambrian-s
+       VENV=$W/venv-cambrian-s
+       mkdir -p "$W"
+
+       step "System packages"
+       apt-get update -qq
+       apt-get install -y -qq --no-install-recommends git libgl1 libglib2.0-0 >/dev/null
+
+       # Jobs that start together would otherwise set up the same repo and env at once. mkdir is
+       # atomic on CephFS; a lock older than 2 h was left by a killed pod and is taken over.
+       LOCK=$W/.cambrian-s-setup.lock
+       until mkdir "$LOCK" 2>/dev/null; do
+         if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +120 2>/dev/null)" ]; then
+           echo "taking over stale $LOCK"; rmdir "$LOCK" 2>/dev/null || true; continue
+         fi
+         echo "waiting for another job's setup ($LOCK)"; sleep 60
+       done
+       trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
+       step "cambrian-s @ ${CAMBRIAN_COMMIT}"
+       [ -d "$REPO/.git" ] || git clone -q "$CAMBRIAN_REPO" "$REPO"
+       cd "$REPO"
+       # Only touch the checkout when the commit changes: other jobs may be running from it.
+       if [ "$(git rev-parse HEAD)" != "$CAMBRIAN_COMMIT" ]; then
+         git cat-file -e "${CAMBRIAN_COMMIT}^{commit}" 2>/dev/null || git fetch -q origin
+         git checkout -q -f "$CAMBRIAN_COMMIT"
+       fi
+       sed -i '/^  token: True$/d' lmms-eval/lmms_eval/tasks/vsibench/vsibench.yaml
+
+       step "Python env"
+       if [ ! -f "$VENV/.complete" ]; then
+         rm -rf "$VENV"
+         python -m venv --system-site-packages "$VENV"
+         source "$VENV/bin/activate"
+         printf '%s\n' torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 pyarrow==15.0.2 > "$VENV/constraints.txt"
+         PIP="pip install -q -c $VENV/constraints.txt"
+         # README "Setup", in order: cambrian (its deps minus torchtext), then lmms-eval.
+         python -c 'import tomllib; print("\n".join(d for d in tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"] if not d.startswith("torchtext")))' > "$VENV/cambrian-deps.txt"
+         $PIP -r "$VENV/cambrian-deps.txt"
+         $PIP --no-deps -e .
+         (cd lmms-eval && $PIP -e .)
+         touch "$VENV/.complete"
+       fi
+       rmdir "$LOCK"; trap - EXIT
+       source "$VENV/bin/activate"
+       cd "$REPO/lmms-eval"   # the cambrians wrapper imports cambrian via sys.path "../"
+       python -c "import torch, transformers, accelerate, datasets, decord, lmms_eval; from cambrian.model.builder import load_pretrained_model; print('torch', torch.__version__, '| transformers', transformers.__version__, '| accelerate', accelerate.__version__, '| datasets', datasets.__version__)"
+
+       step "Weights and VSI-Bench data"
+       # lmms_eval downloads and unzips the videos itself (api/task.py), but skips unzipping
+       # whenever $HF_HOME/vsibench exists, so a cut-off extraction would stick. Do the same
+       # download + unzip here once, with a completion marker, and check every video is there.
+       python -I - <<'PY'
+       import glob, os, shutil, zipfile
+       import datasets
+       from huggingface_hub import snapshot_download
+       for repo in os.environ["HF_MODELS"].split():
+           print(repo, "->", snapshot_download(repo))
+       data = snapshot_download("nyu-visionx/VSI-Bench", repo_type="dataset", etag_timeout=60)
+       dest = os.path.join(os.environ["HF_HOME"], "vsibench")
+       if not os.path.exists(os.path.join(dest, ".complete")):
+           shutil.rmtree(dest, ignore_errors=True)
+           for z in sorted(glob.glob(os.path.join(data, "**/*.zip"), recursive=True)):
+               print("extracting", os.path.basename(z), flush=True)
+               zipfile.ZipFile(z).extractall(dest)
+           open(os.path.join(dest, ".complete"), "w").close()
+       ds = datasets.load_dataset("nyu-visionx/VSI-Bench", split="test")
+       videos = {f"{d}/{s}.mp4" for d, s in zip(ds["dataset"], ds["scene_name"])}
+       missing = sorted(v for v in videos if not os.path.exists(os.path.join(dest, v)))
+       print(f"{len(ds)} questions over {len(videos)} videos; {len(missing)} videos missing")
+       assert not missing, missing[:10]
+       PY
+
+       step "VSI-Bench: ${PRETRAINED}, ${NUM_FRAMES} frames"
+       nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+       NGPU=$(nvidia-smi -L | wc -l)
+       OUT=$W/runs/$(date -u +%Y%m%dT%H%MZ)-cambrian-s-7b-${NUM_FRAMES}f
+       mkdir -p "$OUT"
+       # README "Evaluation > Cambrian-S" (this script uses --output_path as given).
+       bash evaluate_all_in_one.sh --model cambrians --benchmark vsibench --num_processes "$NGPU" \
+         --num_frames "$NUM_FRAMES" --pretrained "$PRETRAINED" --miv_token_len 64 --si_token_len 729 \
+         --output_path "$OUT/vsibench" ${LIMIT:+--limit "$LIMIT"} 2>&1 | tee "$OUT/eval.log"
+       # lmms_eval logs errors and still exits 0, so fail the job if it wrote no results file.
+       # (written as vsibench/<model>/<date>_results.json, samples beside it)
+       RES=$(find "$OUT/vsibench" -name '*_results.json' 2>/dev/null | head -1)
+       [ -n "$RES" ] || { echo "FAILED: no *_results.json under $OUT/vsibench (see eval.log)"; exit 1; }
+       echo "results: $RES"
+     env:
+     - name: CAMBRIAN_REPO
+       value: https://github.com/cambrian-mllm/cambrian-s.git
+     - name: CAMBRIAN_COMMIT          # = cambrian-mllm/cambrian-s main on 2026-11-30
+       value: 058b1b4c96846a229d1c9bb69da6ecf5ceee4a6b
+     - name: PRETRAINED
+       value: nyu-visionx/Cambrian-S-7B
+     - name: NUM_FRAMES               # README default
+       value: "128"
+     - name: HF_MODELS                # weights to download before evaluating
+       value: nyu-visionx/Cambrian-S-7B google/siglip2-so400m-patch14-384
+     - name: LIMIT                    # "" = all 5130 questions
+       value: ""
+     - name: HF_HOME
+       value: /pvc/vsi-bench/hf
+     - name: PIP_NO_CACHE_DIR
+       value: "1"
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     # The container sees all 124 host CPUs but is limited to 16 (resources below), so
+     # without these PyTorch/OpenMP start ~124 threads and get throttled. Keep = cpu limit.
+     - name: OMP_NUM_THREADS
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     - name: DEBIAN_FRONTEND
+       value: noninteractive
+     resources:
+      requests:
+       cpu: 16
+       memory: '32Gi'
+      limits:
+       cpu: 16
+       memory: '64Gi'
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-ucs-bench
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

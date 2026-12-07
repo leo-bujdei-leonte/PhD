@@ -9,8 +9,11 @@
 #   /pvc/vsi-bench/thinking-in-space   repo @ THINKING_COMMIT + submodules (LLaVA-NeXT, transformers, ...)
 #   /pvc/vsi-bench/venv                Python env (the image's torch via system site-packages)
 #   /pvc/vsi-bench/hf                  HF_HOME: model weights, VSI-Bench, videos in hf/vsibench/
+#   /pvc/vsi-bench/models/<name>       local copies (links + fixed config.json) of HF_MODELS, dots -> _
 #   /pvc/vsi-bench/runs/<UTC time>-<model>/   eval.log + lmms_eval output (vsibench/...)
-# Run one job at a time until a first run has got past setup (setup is not safe to race).
+# Run one job at a time until a first run has got past setup (setup is not safe to race);
+# after that, jobs for different models can run side by side.
+# The script block is shared with the other manifests here; keep them identical.
 #
 #   kubectl create -f PhD/vsi-bench/k8s/llava-next-video-7b.yaml
 #   kubectl logs -f job/<name>
@@ -23,11 +26,16 @@
 # - Submodule URLs are git@github.com:... and pods have no SSH key, so git rewrites them to https.
 # - vsibench.yaml passes token=True to datasets.load_dataset, which fails without a stored
 #   Hugging Face login; the dataset is public, so the line is dropped.
+# - flash-attn is installed (prebuilt wheel): LLaVA-NeXT loads models with FlashAttention-2 by
+#   default and fails without it. deepspeed does not build here (no nvcc) and is not needed.
 # - lmms_eval has no resume, so a retried pod reruns the whole evaluation (setup is cached).
 #
-# Runtime: about 2-4 h on one GPU for 5130 questions (estimate, not yet measured). For more
+# Runtime: ~2.1 s/question on one A100 40GB (20-question smoke run, 2026-11-30), so ~3 h for
+# all 5130 questions (the full run took 2 h 41 min, 35.7 overall vs the paper's 35.6), plus
+# ~4 min to load the model; setup is ~10 min on a first run. For more
 # GPUs, raise nvidia.com/gpu below: the script passes the pod's GPU count to --num_processes.
-# Set LIMIT (e.g. "20") for a quick smoke run on the first N questions.
+# Smoke run on the first 20 questions (sets LIMIT, the env var below):
+#   sed '/name: LIMIT/{n;s/value: ""/value: "20"/}' PhD/vsi-bench/k8s/<file>.yaml | kubectl create -f -
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -70,8 +78,11 @@ spec:
        git config --global url."https://github.com/".insteadOf "git@github.com:"
        [ -d "$REPO/.git" ] || git clone -q "$THINKING_REPO" "$REPO"
        cd "$REPO"
-       git cat-file -e "${THINKING_COMMIT}^{commit}" 2>/dev/null || git fetch -q origin
-       git checkout -q -f "$THINKING_COMMIT"
+       # Only touch the checkout when the commit changes: other jobs may be running from it.
+       if [ "$(git rev-parse HEAD)" != "$THINKING_COMMIT" ]; then
+         git cat-file -e "${THINKING_COMMIT}^{commit}" 2>/dev/null || git fetch -q origin
+         git checkout -q -f "$THINKING_COMMIT"
+       fi
        git submodule update --init --recursive
        git submodule status
        sed -i '/^  token: True$/d' lmms_eval/tasks/vsibench/vsibench.yaml
@@ -93,18 +104,62 @@ spec:
          touch "$W/venv/.complete"
        fi
        source "$W/venv/bin/activate"
-       python -c "import torch, transformers, accelerate, datasets, decord, lmms_eval; print('torch', torch.__version__, '| transformers', transformers.__version__, '| accelerate', accelerate.__version__, '| datasets', datasets.__version__)"
+       # LLaVA-NeXT's load_pretrained_model defaults to attn_implementation="flash_attention_2",
+       # which the README never installs. Prebuilt wheel for this image (torch 2.5, CUDA 12, py3.11).
+       if ! python -c "import flash_attn" 2>/dev/null; then
+         ABI=$(python -c "import torch; print(str(torch._C._GLIBCXX_USE_CXX11_ABI).upper())")
+         pip install -q --no-deps "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.5cxx11abi${ABI}-cp311-cp311-linux_x86_64.whl"
+       fi
+       python -c "import torch, transformers, accelerate, datasets, decord, flash_attn, lmms_eval; print('flash_attn', flash_attn.__version__); print('torch', torch.__version__, '| transformers', transformers.__version__, '| accelerate', accelerate.__version__, '| datasets', datasets.__version__)"
 
        step "Weights and VSI-Bench data"
        # lmms_eval downloads and unzips the videos itself (api/task.py), but skips unzipping
        # whenever $HF_HOME/vsibench exists, so a cut-off extraction would stick. Do the same
        # download + unzip here once, with a completion marker, and check every video is there.
        python -I - <<'PY'
-       import glob, os, shutil, zipfile
+       import glob, json, os, shutil, zipfile
        import datasets
        from huggingface_hub import snapshot_download
-       for repo in ("lmms-lab/LLaVA-NeXT-Video-7B-Qwen2", "google/siglip-so400m-patch14-384"):
-           print(repo, "->", snapshot_download(repo))
+       # Local copy of each model as models/<name, dots -> _>: links to the snapshot's files, plus
+       # a config.json with "org/repo--" dropped from auto_map. transformers 4.45 imports a repo's
+       # own model code (trust_remote_code) under the repo's name, which breaks on a dot
+       # (SenseNova-SI-1.1-...), and a "repo--" auto_map entry makes it fetch that code from the
+       # Hub even when loading from a local directory; from the copy it uses the local code.
+       models = os.path.join(os.path.dirname(os.environ["HF_HOME"]), "models")
+       os.makedirs(models, exist_ok=True)
+       def strip_repo(cfg):
+           am = cfg.get("auto_map", {})
+           for k, v in am.items():
+               am[k] = [x.split("--")[-1] if isinstance(x, str) else x for x in v] if isinstance(v, list) else v.split("--")[-1]
+           for v in cfg.values():
+               if isinstance(v, dict):
+                   strip_repo(v)
+       for repo in os.environ["HF_MODELS"].split():
+           snap = snapshot_download(repo)
+           dest = os.path.join(models, repo.split("/")[-1].replace(".", "_"))
+           stamp = os.path.join(dest, ".snapshot")
+           if not (os.path.isfile(stamp) and open(stamp).read() == snap):
+               tmp, old = f"{dest}.tmp{os.getpid()}", f"{dest}.old{os.getpid()}"
+               shutil.rmtree(tmp, ignore_errors=True)
+               for root, _, files in os.walk(snap):
+                   rel = os.path.relpath(root, snap)
+                   os.makedirs(os.path.join(tmp, rel), exist_ok=True)
+                   for f in files:
+                       src, dst = os.path.join(root, f), os.path.join(tmp, rel, f)
+                       if rel == "." and f == "config.json":
+                           cfg = json.load(open(src))
+                           strip_repo(cfg)
+                           json.dump(cfg, open(dst, "w"), indent=2)
+                       else:
+                           os.symlink(os.path.realpath(src), dst)
+               open(os.path.join(tmp, ".snapshot"), "w").write(snap)
+               if os.path.islink(dest):
+                   os.unlink(dest)
+               elif os.path.isdir(dest):
+                   os.rename(dest, old)
+               os.rename(tmp, dest)
+               shutil.rmtree(old, ignore_errors=True)
+           print(repo, "->", snap, "| local copy", dest, json.load(open(os.path.join(dest, "config.json"))).get("auto_map", ""))
        data = snapshot_download("nyu-visionx/VSI-Bench", repo_type="dataset", etag_timeout=60)
        dest = os.path.join(os.environ["HF_HOME"], "vsibench")
        if not os.path.exists(os.path.join(dest, ".complete")):
@@ -125,10 +180,24 @@ spec:
        NGPU=$(nvidia-smi -L | wc -l)
        OUT=$W/runs/$(date -u +%Y%m%dT%H%MZ)-${MODEL}
        mkdir -p "$OUT"
+       EVAL_SH=evaluate_all_in_one.sh
+       if [ -n "$MODEL_FAMILY" ]; then
+         # MODEL is not one of the script's entries: add it, to a private copy so the shared
+         # checkout (which other running jobs' bash is still reading) is left alone.
+         EVAL_SH=/tmp/evaluate_all_in_one.sh
+         awk -v m="$MODEL" -v f="$MODEL_FAMILY" -v a="$MODEL_ARGS" '{ print }
+           /^    case "\$model" in$/ { printf "    \"%s\")\n        model_family=\"%s\"\n        model_args=\"%s\"\n        ;;\n", m, f, a }' \
+           evaluate_all_in_one.sh > "$EVAL_SH"
+         grep -A3 "\"$MODEL\")" "$EVAL_SH"
+       fi
        # README "Evaluation"; the script appends /vsibench to --output_path.
-       bash evaluate_all_in_one.sh --model "$MODEL" --num_processes "$NGPU" --benchmark vsibench \
+       bash "$EVAL_SH" --model "$MODEL" --num_processes "$NGPU" --benchmark vsibench \
          --output_path "$OUT" ${LIMIT:+--limit "$LIMIT"} 2>&1 | tee "$OUT/eval.log"
-       echo "results: $OUT/vsibench"
+       # lmms_eval logs errors and still exits 0, so fail the job if it wrote no results file.
+       # (written as vsibench/<time>_<model>_model_args_<hash>/{results,vsibench}.json)
+       RES=$(find "$OUT/vsibench" -name results.json 2>/dev/null | head -1)
+       [ -n "$RES" ] || { echo "FAILED: no results.json under $OUT/vsibench (see eval.log)"; exit 1; }
+       echo "results: $RES"
      env:
      - name: THINKING_REPO
        value: https://github.com/leo-bujdei-leonte/thinking-in-space.git
@@ -136,6 +205,12 @@ spec:
        value: 51e089c3ae69b9435e9489058610f5b3964c56a8
      - name: MODEL                    # a model key from evaluate_all_in_one.sh
        value: llava_next_video_7b_qwen2_32f
+     - name: MODEL_FAMILY             # "" = MODEL is already in the script; else add it with these
+       value: ""
+     - name: MODEL_ARGS
+       value: ""
+     - name: HF_MODELS                # weights to download before evaluating
+       value: lmms-lab/LLaVA-NeXT-Video-7B-Qwen2 google/siglip-so400m-patch14-384
      - name: LIMIT                    # "" = all 5130 questions
        value: ""
      - name: HF_HOME

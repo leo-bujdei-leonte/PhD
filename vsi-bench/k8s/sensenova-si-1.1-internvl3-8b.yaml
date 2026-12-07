@@ -1,0 +1,236 @@
+# VSI-Bench evaluation of SenseNova-SI-1.1-InternVL3-8B with the thinking-in-space code, the
+# same way as llava-next-video-7b.yaml (see that file's header for setup, PVC layout and the
+# departures from the README). The script block is identical to that file's; keep it so.
+#
+# evaluate_all_in_one.sh has no entry for this model, so the job adds one (to a private copy):
+# lmms_eval's internvl2 wrapper, which loads the model's own Hub code (InternVL3 has the same
+# AutoModel + model.chat interface as InternVL2), video mode, 32 frames at one 448px tile each,
+# greedy decoding with the task's max_new_tokens=16:
+#   --model internvl2 --model_args pretrained=<sensenova/SenseNova-SI-1.1-InternVL3-8B>,modality=video,max_frames_num=32
+# (pretrained= is a local copy of the downloaded repo, see the download step: transformers 4.45
+# cannot load the model's own code straight from a repo whose name contains a dot.)
+# 32 frames matches the LLaVA-NeXT-Video run; the script's own InternVL2 entries use 8.
+# This is not how SenseNova report their VSI-Bench score (EASI, with its own prompts and
+# frame sampling), but the full run here still landed close: 68.9 overall vs their 68.7.
+#
+# Runtime: ~2 s/question on one A100 40GB; the full run (2026-12-01) took 2 h 58 min.
+#
+#   kubectl create -f PhD/vsi-bench/k8s/sensenova-si-1.1-internvl3-8b.yaml
+#   kubectl logs -f job/<name>
+# Smoke run on the first 20 questions (sets LIMIT, the env var below):
+#   sed '/name: LIMIT/{n;s/value: ""/value: "20"/}' PhD/vsi-bench/k8s/<file>.yaml | kubectl create -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: vsi-bench-sensenova-si-1-1-8b-
+ labels:
+  kueue.x-k8s.io/queue-name:  eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 1                    # a retry reuses the cached setup but redoes the evaluation
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   # Any GPU model (A100 40/80 GB, H100, H200): the 8B model in bf16 needs ~17 GB.
+   # H100/H200 nodes don't carry eidf029_node, so that selector is left out.
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   containers:
+   - name: vsi-bench
+     image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+     command: ["/bin/bash", "-c"]
+     args:
+     - |
+       set -euo pipefail
+       step() { echo; echo "================ $* [$(date -u +%H:%M:%S)] ================"; }
+       W=/pvc/vsi-bench
+       REPO=$W/thinking-in-space
+       mkdir -p "$W"
+
+       step "System packages"
+       apt-get update -qq
+       apt-get install -y -qq --no-install-recommends git libgl1 libglib2.0-0 >/dev/null
+
+       step "thinking-in-space @ ${THINKING_COMMIT}"
+       git config --global url."https://github.com/".insteadOf "git@github.com:"
+       [ -d "$REPO/.git" ] || git clone -q "$THINKING_REPO" "$REPO"
+       cd "$REPO"
+       # Only touch the checkout when the commit changes: other jobs may be running from it.
+       if [ "$(git rev-parse HEAD)" != "$THINKING_COMMIT" ]; then
+         git cat-file -e "${THINKING_COMMIT}^{commit}" 2>/dev/null || git fetch -q origin
+         git checkout -q -f "$THINKING_COMMIT"
+       fi
+       git submodule update --init --recursive
+       git submodule status
+       sed -i '/^  token: True$/d' lmms_eval/tasks/vsibench/vsibench.yaml
+
+       step "Python env"
+       if [ ! -f "$W/venv/.complete" ]; then
+         rm -rf "$W/venv"
+         python -m venv --system-site-packages "$W/venv"
+         source "$W/venv/bin/activate"
+         printf '%s\n' torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 numpy==1.26.4 \
+           accelerate==0.34.2 huggingface-hub==0.25.2 pyarrow==15.0.2 > "$W/venv/constraints.txt"
+         PIP="pip install -q -c $W/venv/constraints.txt"
+         # README "Installation", in order.
+         (cd transformers && $PIP -e .)
+         $PIP -e .
+         $PIP "s2wrapper@git+https://github.com/bfshi/scaling_on_scales"
+         DS_BUILD_OPS=0 $PIP --no-build-isolation deepspeed \
+           || echo "WARNING: deepspeed did not install; llava_vid inference does not use it"
+         touch "$W/venv/.complete"
+       fi
+       source "$W/venv/bin/activate"
+       # LLaVA-NeXT's load_pretrained_model defaults to attn_implementation="flash_attention_2",
+       # which the README never installs. Prebuilt wheel for this image (torch 2.5, CUDA 12, py3.11).
+       if ! python -c "import flash_attn" 2>/dev/null; then
+         ABI=$(python -c "import torch; print(str(torch._C._GLIBCXX_USE_CXX11_ABI).upper())")
+         pip install -q --no-deps "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.5cxx11abi${ABI}-cp311-cp311-linux_x86_64.whl"
+       fi
+       python -c "import torch, transformers, accelerate, datasets, decord, flash_attn, lmms_eval; print('flash_attn', flash_attn.__version__); print('torch', torch.__version__, '| transformers', transformers.__version__, '| accelerate', accelerate.__version__, '| datasets', datasets.__version__)"
+
+       step "Weights and VSI-Bench data"
+       # lmms_eval downloads and unzips the videos itself (api/task.py), but skips unzipping
+       # whenever $HF_HOME/vsibench exists, so a cut-off extraction would stick. Do the same
+       # download + unzip here once, with a completion marker, and check every video is there.
+       python -I - <<'PY'
+       import glob, json, os, shutil, zipfile
+       import datasets
+       from huggingface_hub import snapshot_download
+       # Local copy of each model as models/<name, dots -> _>: links to the snapshot's files, plus
+       # a config.json with "org/repo--" dropped from auto_map. transformers 4.45 imports a repo's
+       # own model code (trust_remote_code) under the repo's name, which breaks on a dot
+       # (SenseNova-SI-1.1-...), and a "repo--" auto_map entry makes it fetch that code from the
+       # Hub even when loading from a local directory; from the copy it uses the local code.
+       models = os.path.join(os.path.dirname(os.environ["HF_HOME"]), "models")
+       os.makedirs(models, exist_ok=True)
+       def strip_repo(cfg):
+           am = cfg.get("auto_map", {})
+           for k, v in am.items():
+               am[k] = [x.split("--")[-1] if isinstance(x, str) else x for x in v] if isinstance(v, list) else v.split("--")[-1]
+           for v in cfg.values():
+               if isinstance(v, dict):
+                   strip_repo(v)
+       for repo in os.environ["HF_MODELS"].split():
+           snap = snapshot_download(repo)
+           dest = os.path.join(models, repo.split("/")[-1].replace(".", "_"))
+           stamp = os.path.join(dest, ".snapshot")
+           if not (os.path.isfile(stamp) and open(stamp).read() == snap):
+               tmp, old = f"{dest}.tmp{os.getpid()}", f"{dest}.old{os.getpid()}"
+               shutil.rmtree(tmp, ignore_errors=True)
+               for root, _, files in os.walk(snap):
+                   rel = os.path.relpath(root, snap)
+                   os.makedirs(os.path.join(tmp, rel), exist_ok=True)
+                   for f in files:
+                       src, dst = os.path.join(root, f), os.path.join(tmp, rel, f)
+                       if rel == "." and f == "config.json":
+                           cfg = json.load(open(src))
+                           strip_repo(cfg)
+                           json.dump(cfg, open(dst, "w"), indent=2)
+                       else:
+                           os.symlink(os.path.realpath(src), dst)
+               open(os.path.join(tmp, ".snapshot"), "w").write(snap)
+               if os.path.islink(dest):
+                   os.unlink(dest)
+               elif os.path.isdir(dest):
+                   os.rename(dest, old)
+               os.rename(tmp, dest)
+               shutil.rmtree(old, ignore_errors=True)
+           print(repo, "->", snap, "| local copy", dest, json.load(open(os.path.join(dest, "config.json"))).get("auto_map", ""))
+       data = snapshot_download("nyu-visionx/VSI-Bench", repo_type="dataset", etag_timeout=60)
+       dest = os.path.join(os.environ["HF_HOME"], "vsibench")
+       if not os.path.exists(os.path.join(dest, ".complete")):
+           shutil.rmtree(dest, ignore_errors=True)
+           for z in sorted(glob.glob(os.path.join(data, "**/*.zip"), recursive=True)):
+               print("extracting", os.path.basename(z), flush=True)
+               zipfile.ZipFile(z).extractall(dest)
+           open(os.path.join(dest, ".complete"), "w").close()
+       ds = datasets.load_dataset("nyu-visionx/VSI-Bench", split="test")
+       videos = {f"{d}/{s}.mp4" for d, s in zip(ds["dataset"], ds["scene_name"])}
+       missing = sorted(v for v in videos if not os.path.exists(os.path.join(dest, v)))
+       print(f"{len(ds)} questions over {len(videos)} videos; {len(missing)} videos missing")
+       assert not missing, missing[:10]
+       PY
+
+       step "VSI-Bench: ${MODEL}"
+       nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+       NGPU=$(nvidia-smi -L | wc -l)
+       OUT=$W/runs/$(date -u +%Y%m%dT%H%MZ)-${MODEL}
+       mkdir -p "$OUT"
+       EVAL_SH=evaluate_all_in_one.sh
+       if [ -n "$MODEL_FAMILY" ]; then
+         # MODEL is not one of the script's entries: add it, to a private copy so the shared
+         # checkout (which other running jobs' bash is still reading) is left alone.
+         EVAL_SH=/tmp/evaluate_all_in_one.sh
+         awk -v m="$MODEL" -v f="$MODEL_FAMILY" -v a="$MODEL_ARGS" '{ print }
+           /^    case "\$model" in$/ { printf "    \"%s\")\n        model_family=\"%s\"\n        model_args=\"%s\"\n        ;;\n", m, f, a }' \
+           evaluate_all_in_one.sh > "$EVAL_SH"
+         grep -A3 "\"$MODEL\")" "$EVAL_SH"
+       fi
+       # README "Evaluation"; the script appends /vsibench to --output_path.
+       bash "$EVAL_SH" --model "$MODEL" --num_processes "$NGPU" --benchmark vsibench \
+         --output_path "$OUT" ${LIMIT:+--limit "$LIMIT"} 2>&1 | tee "$OUT/eval.log"
+       # lmms_eval logs errors and still exits 0, so fail the job if it wrote no results file.
+       # (written as vsibench/<time>_<model>_model_args_<hash>/{results,vsibench}.json)
+       RES=$(find "$OUT/vsibench" -name results.json 2>/dev/null | head -1)
+       [ -n "$RES" ] || { echo "FAILED: no results.json under $OUT/vsibench (see eval.log)"; exit 1; }
+       echo "results: $RES"
+     env:
+     - name: THINKING_REPO
+       value: https://github.com/leo-bujdei-leonte/thinking-in-space.git
+     - name: THINKING_COMMIT          # = vision-x-nyu/thinking-in-space main on 2026-11-30
+       value: 51e089c3ae69b9435e9489058610f5b3964c56a8
+     - name: MODEL                    # a model key from evaluate_all_in_one.sh
+       value: sensenova_si_1p1_internvl3_8b_32f
+     - name: MODEL_FAMILY             # "" = MODEL is already in the script; else add it with these
+       value: internvl2
+     - name: MODEL_ARGS
+       # local copy of the HF snapshot, made by the download step (see there for why)
+       value: pretrained=/pvc/vsi-bench/models/SenseNova-SI-1_1-InternVL3-8B,modality=video,max_frames_num=32
+     - name: HF_MODELS                # weights to download before evaluating
+       value: sensenova/SenseNova-SI-1.1-InternVL3-8B
+     - name: LIMIT                    # "" = all 5130 questions
+       value: ""
+     - name: HF_HOME
+       value: /pvc/vsi-bench/hf
+     - name: PIP_NO_CACHE_DIR
+       value: "1"
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     # The container sees all 124 host CPUs but is limited to 16 (resources below), so
+     # without these PyTorch/OpenMP start ~124 threads and get throttled. Keep = cpu limit.
+     - name: OMP_NUM_THREADS
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     - name: DEBIAN_FRONTEND
+       value: noninteractive
+     resources:
+      requests:
+       cpu: 16
+       memory: '32Gi'
+      limits:
+       cpu: 16
+       memory: '64Gi'
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-ucs-bench
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi
