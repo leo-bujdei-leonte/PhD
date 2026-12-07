@@ -1,0 +1,25 @@
+# Persistent storage for the AVP (Active Video Perception) evaluation, mounted at /pvc:
+#   /pvc/data/<Bench>/            benchmark videos (prepare-data.yaml): LVBench ~62 GB, Video-MME
+#                                 ~101 GB, LongVideoBench val ~75 GB, HourVideo dev ~40-140 GB
+#   /pvc/dl/                      partial downloads (emptied as each benchmark finishes)
+#   /pvc/ActiveVideoPerception/   AVP at the pinned commit (scripts/fetch_avp.py)
+#   /pvc/venv-avp/                Python env for the AVP workers
+#   /pvc/hf/                      HF_HOME: Qwen3-VL weights (~17 GB) and HF download cache
+#   /pvc/anno/<bench>.json        AVP annotation files with absolute video paths
+#   /pvc/cache/frames/            decoded JPEG frames shared by all workers and pods
+#   /pvc/runs/<run>/              results, per-shard logs, server logs
+#
+#   kubectl create -f PhD/avp/k8s/pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+ name: s2992811-avp
+ labels:
+   eidf/user: s2992811-infk8s
+spec:
+ accessModes:
+  - ReadWriteMany
+ resources:
+  requests:
+   storage: 800Gi
+ storageClassName: csi-cephfs-sc

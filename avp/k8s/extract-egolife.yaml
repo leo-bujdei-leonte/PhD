@@ -1,0 +1,59 @@
+# CPU job: extract EgoLife's 1-fps frame pool for EgoMemReason (scripts/egolife_frames.py) on the
+# EgoLife PVC, for one identity (create one job per identity; each follows prepare-egolife.yaml's
+# download until it is complete). Afterwards build the index once:
+#
+#   for i in A1_JAKE A2_ALICE A3_TASHA A4_LUCIA A5_KATRINA A6_SHURE; do
+#     sed "s/value: IDENTITY/value: $i/; s/generateName: avp-extract-egolife-/&$(echo $i | tr A-Z_ a-z-)-/" \
+#       PhD/avp/k8s/extract-egolife.yaml | kubectl create -f -
+#   done
+#
+# Each clip costs ~3.5 s of CPU (keyframes are 12.5 s apart, so 1 fps means a full decode); the
+# request stays at 500m (CLAUDE.md: CPU quota) and the limit lets it use idle cores.
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: avp-extract-egolife-
+ labels:
+  kueue.x-k8s.io/queue-name: eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ backoffLimit: 2
+ activeDeadlineSeconds: 86400
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   containers:
+   - name: extract
+     image: python:3.12-slim          # av 19 needs Python >= 3.12
+     command: ["/bin/bash", "-c"]
+     args:
+     - |
+       set -euo pipefail
+       pip install -q --no-cache-dir --root-user-action=ignore av==19.0.2 pillow==11.3.0
+       python -u /scripts/egolife_frames.py extract --root /pvc/data/EgoLife --identity "$IDENTITY" --procs 8 --follow
+     env:
+     - name: IDENTITY
+       value: IDENTITY
+     resources:
+      requests:
+       cpu: 500m
+       memory: 2Gi
+      limits:
+       cpu: "8"
+       memory: 8Gi
+     volumeMounts:
+     - name: egolife
+       mountPath: /pvc/data/EgoLife
+     - name: scripts
+       mountPath: /scripts
+   volumes:
+   - name: egolife
+     persistentVolumeClaim:
+      claimName: s2992811-egolife
+   - name: scripts
+     configMap:
+      name: s2992811-avp-scripts

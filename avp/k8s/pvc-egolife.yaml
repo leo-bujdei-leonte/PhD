@@ -1,0 +1,20 @@
+# EgoLife videos for EgoMemReason (lmms-lab/EgoLife: 6 people x 7 days, 32K 30-s clips, 512 GB),
+# on their own PVC so the AVP PVC keeps room for the other benchmarks. Mounted by
+# prepare-egolife.yaml and eval.yaml at /pvc/data/EgoLife:
+#   /pvc/data/EgoLife/<A1_JAKE..A6_SHURE>/DAY<d>/DAY<d>_<id>_<HHMMSSff>.mp4
+# EgoLife's data licence (https://egolife-ai.github.io/) applies; accepted by the user 2026-12-06.
+#
+#   kubectl create -f PhD/avp/k8s/pvc-egolife.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+ name: s2992811-egolife
+ labels:
+   eidf/user: s2992811-infk8s
+spec:
+ accessModes:
+  - ReadWriteMany
+ resources:
+  requests:
+   storage: 1Ti
+ storageClassName: csi-cephfs-sc

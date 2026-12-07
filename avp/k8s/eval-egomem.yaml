@@ -1,0 +1,133 @@
+# EgoMemReason (Ted412/EgoMemReason, arXiv 2605.09874: 500 MCQs over each EgoLife participant's
+# week, asked at a query time tq) with Qwen3-VL-8B-Instruct, with the paper's sampling:
+#   MODE=baseline  uniform FRAMES frames from the week's start to tq, one call, as the authors'
+#                  evaluation/Qwen3VL script (FRAMES=256: Table 1's Qwen-3-VL-8B 29.6;
+#                  1024: the paper's default count, Table 4's 28.3)
+#   MODE=avp       the authors' AVP port (agentic/AVP; Table 1's AVP 34.0 used Gemini-3-Flash)
+#                  with every model call sent to Qwen3-VL instead
+# Pod entrypoint: scripts/run_egomem.sh (details there and in egomem_*.py).
+#
+# Prerequisites: EgoLife downloaded (prepare-egolife.yaml), its 1-fps frames extracted and indexed
+# (extract-egolife.yaml). Submit with submit.sh, which picks this file for the "egomem" bench:
+#   PhD/avp/k8s/submit.sh egomem 1 MODE=baseline FRAMES=256 LIMIT=8 RUN_NAME=smoke-egomem PARTIAL_DATA=1
+#   PhD/avp/k8s/submit.sh egomem 2 MODE=baseline FRAMES=256
+#   PhD/avp/k8s/submit.sh egomem 4 MODE=baseline FRAMES=1024 WORKERS=2
+#   PhD/avp/k8s/submit.sh egomem 4 MODE=avp
+# Output: /pvc/runs/<RUN_NAME>/ (default Qwen3-VL-8B-Instruct-egomem-{baseline-<F>f,avp}):
+#   submission.json (score it with scripts/score_egomem.py), predictions.jsonl, summary.json,
+#   shard_<i>/part_<k>/, logs/. A failed or evicted pod can be created again: it resumes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: avp-egomem-
+ labels:
+  kueue.x-k8s.io/queue-name: eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 2
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 172800
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   # 80 GB or more: one 1024-frame baseline call is ~126K tokens (~18 GiB of KV cache), an AVP
+   # observation up to ~132K, beside ~17 GB of weights and the vision encoder's peak.
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   affinity:
+    nodeAffinity:
+     requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: nvidia.com/gpu.product
+          operator: In
+          values: [NVIDIA-H100-80GB-HBM3, NVIDIA-H200, NVIDIA-A100-SXM4-80GB]
+   containers:
+   - name: egomem
+     image: vllm/vllm-openai:v0.11.0     # CUDA 12.8 = the nodes' driver (570); later images need 12.9+
+     command: ["/bin/bash", "/scripts/run_egomem.sh"]
+     env:
+     - name: BENCH                    # fixed (submit.sh's first argument)
+       value: "egomem"
+     - name: MODE                     # baseline | avp
+       value: "baseline"
+     - name: FRAMES                   # MODE=baseline: uniform frames up to the query time
+       value: "256"
+     - name: RUN_NAME                 # "" = <model>-egomem-{baseline-<FRAMES>f,avp}; same name = resume
+       value: ""
+     - name: POD_INDEX                # this pod's slice of the shards (submit.sh sets it)
+       value: "0"
+     - name: PODS                     # pods splitting the 500 questions
+       value: "1"
+     # Runner processes in this pod, sharing its server. For FRAMES=1024 use 2: each call is ~126K
+     # tokens and an 80 GB card holds ~320K tokens of KV cache, so with more workers a question
+     # group's cached frames are evicted before its next question.
+     - name: WORKERS
+       value: "4"
+     - name: LIMIT                    # "" = all 500 questions; N = the first N (smoke test)
+       value: ""
+     - name: PARTIAL_DATA             # "1" = smoke test on the frames extracted so far
+       value: ""
+     - name: MODEL
+       value: Qwen/Qwen3-VL-8B-Instruct
+     - name: EGOMEM_COMMIT            # = Ziyang412/EgoMemReason main on 2026-12-06
+       value: 2ea98f7002bfad785532b186964cd779b6cd0ed6
+     - name: EGOMEM_ANNO_REVISION     # = HF dataset Ted412/EgoMemReason main on 2026-12-06
+       value: 7e581505b9dce0e85193a27ae689ff899d0bc507
+     - name: MAX_IMAGES               # images per request (baseline FRAMES; AVP <= 512 per observation)
+       value: "1024"
+     # AVP's largest observation: 512 frames x 258 tokens (512 px) + ~10.5K prompt (its frame list)
+     # + 4K output = ~147K; a 1024-frame baseline call is ~126K
+     - name: MAX_MODEL_LEN
+       value: "163840"
+     - name: GPU_HEADROOM_GIB         # GPU memory vLLM leaves free for the vision encoder's peak
+       value: "10"
+     - name: AVP_MAX_TOKENS           # MODE=avp: new tokens per call
+       value: "4096"
+     - name: HF_HOME
+       value: /pvc/hf
+     - name: PIP_NO_CACHE_DIR
+       value: "1"
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     - name: OMP_NUM_THREADS          # = cpu limit (run_egomem.sh sets 1 for each worker)
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     resources:
+      requests:
+       cpu: 16
+       memory: 64Gi
+      limits:
+       cpu: 16
+       memory: 96Gi
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: egolife
+       mountPath: /pvc/data/EgoLife
+     - name: scripts
+       mountPath: /scripts
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-avp
+   - name: egolife
+     persistentVolumeClaim:
+      claimName: s2992811-egolife
+   - name: scripts
+     configMap:
+      name: s2992811-avp-scripts
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

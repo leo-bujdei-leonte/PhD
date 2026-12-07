@@ -1,0 +1,132 @@
+# AVP (Active Video Perception, SalesforceAIResearch/ActiveVideoPerception) on one benchmark, with
+# Qwen3-VL-8B-Instruct in place of Gemini. Follows the README's "Evaluation" section: AVP's own
+# evaluate_dataset per worker (what scripts/run_eval_parallel.sh runs), paper defaults
+# max_turns (R_max) = 3 and tau_conf = 0.7, results merged into results.jsonl + summary.json.
+# What differs from the README, and why, is in scripts/avp_local.py and scripts/serve_qwen3vl.py:
+# Gemini calls go to a local vLLM server; regions are decoded from the original video at exact
+# times instead of `ffmpeg -c copy` clips; frame budgets fit a 64K-token context.
+#
+# Submit with submit.sh (renders this file per pod and refreshes the scripts ConfigMap):
+#   PhD/avp/k8s/submit.sh videomme 1 LIMIT=20 RUN_NAME=smoke-videomme AVP_DEBUG=true   # smoke
+#   PhD/avp/k8s/submit.sh videomme 2                       # full, split over 2 GPU pods
+# Benchmarks: lvbench, videomme, lvb (download each first with prepare-data.yaml).
+# Output: /pvc/runs/<RUN_NAME>/ (default Qwen3-VL-8B-Instruct-<bench>): summary.json, results.jsonl,
+#   shard_<i>/part_<k>/ (AVP's per-sample plans, evidence, history; usage.jsonl per model call),
+#   logs/{shard_<i>,server-*,gpu-*}.log. Copy out with pvc-shell.yaml.
+# A failed or evicted pod can simply be created again with the same RUN_NAME: it resumes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: avp-qwen3vl-
+ labels:
+  kueue.x-k8s.io/queue-name: eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ completions: 1
+ backoffLimit: 2                    # a retried pod resumes where the last one stopped
+ activeDeadlineSeconds: 43200       # 12 h
+ ttlSecondsAfterFinished: 172800
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   # Any GPU (A100 40/80 GB, H100, H200): the 8B model needs ~17 GB; the rest is KV cache for up
+   # to 64K-token prompts, so 80 GB cards serve the workers' requests with less queueing.
+   nodeSelector:
+    nvidia.com/gpu.present: "true"
+   containers:
+   - name: avp
+     image: vllm/vllm-openai:v0.11.0     # CUDA 12.8 = the nodes' driver (570); later images need 12.9+
+     command: ["/bin/bash", "/scripts/run_avp.sh"]
+     env:
+     - name: BENCH                    # lvbench | videomme | lvb
+       value: "videomme"
+     - name: RUN_NAME                 # "" = <model>-<bench>; same name = resume
+       value: ""
+     - name: POD_INDEX                # this pod's slice of the shards (submit.sh sets it)
+       value: "0"
+     - name: PODS                     # pods splitting this benchmark
+       value: "1"
+     - name: WORKERS                  # AVP worker processes in this pod
+       value: "16"
+     - name: LIMIT                    # "" = all questions; N = the first N (smoke test)
+       value: ""
+     - name: RETRY_ERRORS             # "1" = rerun only questions whose result is an error
+       value: ""
+     - name: PARTIAL_DATA             # "1" = smoke test on the videos downloaded so far
+       value: ""
+     - name: AVP_DEBUG                # AVP's verbose per-round logging in shard logs
+       value: "false"
+     - name: MODEL
+       value: Qwen/Qwen3-VL-8B-Instruct
+     - name: AVP_COMMIT               # = SalesforceAIResearch/ActiveVideoPerception main on 2026-12-06
+       value: a2b6f2854ee4232be5ce49fe07a02691e413a8df
+     - name: MODE                     # avp | baseline (one call per question, no AVP loop)
+       value: avp
+     - name: BASELINE_FRAMES          # MODE=baseline: uniform frames over the whole video
+       value: "512"
+     - name: BASELINE_RES             # MODE=baseline: low | medium | high (AVP's pixel caps)
+       value: low
+     - name: MAX_TURNS                # R_max (paper and README default)
+       value: "3"
+     - name: TAU                      # tau_conf (paper and README default)
+       value: "0.7"
+     # AVP's config clamps fps so one observation sends at most max_frame_<res> frames. The
+     # README's Gemini config uses 2048 / 512 / 128 (~130K tokens at Gemini's 66 / 258 tokens per
+     # frame); these are a quarter of that, to fit Qwen3-VL in a 64K context (~31K video tokens).
+     - name: MAX_FRAME_LOW
+       value: "512"
+     - name: MAX_FRAME_MEDIUM
+       value: "128"
+     - name: MAX_FRAME_HIGH
+       value: "32"
+     - name: AVP_VIDEO_TOKEN_BUDGET   # cap per call over all regions (frames + timestamp tokens)
+       value: "36000"
+     - name: MAX_MODEL_LEN            # longest call: ~36K video + ~5K text tokens + 4K output
+       value: "49152"
+     - name: GPU_HEADROOM_GIB         # GPU memory vLLM leaves free for the vision encoder's peak
+       value: "10"
+     - name: AVP_FRAME_CACHE          # decoded frames shared by workers and pods
+       value: /pvc/cache/frames
+     - name: HF_HOME
+       value: /pvc/hf
+     - name: PIP_NO_CACHE_DIR
+       value: "1"
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     # The container sees all 124 host CPUs but is limited to 16; keep these = cpu limit
+     # (run_avp.sh sets 1 for each AVP worker process).
+     - name: OMP_NUM_THREADS
+       value: "16"
+     - name: MKL_NUM_THREADS
+       value: "16"
+     - name: OPENBLAS_NUM_THREADS
+       value: "16"
+     resources:
+      requests:
+       cpu: 16
+       memory: 64Gi
+      limits:
+       cpu: 16
+       memory: 96Gi
+       nvidia.com/gpu: 1
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: scripts
+       mountPath: /scripts
+     - name: dshm
+       mountPath: /dev/shm
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-avp
+   - name: scripts
+     configMap:
+      name: s2992811-avp-scripts
+   - name: dshm
+     emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

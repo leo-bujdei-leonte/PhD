@@ -1,0 +1,79 @@
+# CPU-only job: download one benchmark's videos onto the AVP PVC (scripts/prepare_data.py).
+# Run one job per benchmark (they can run at the same time); each is resumable, so to retry
+# a failed one just create it again. Needs the PVC (pvc.yaml) and the scripts ConfigMap:
+#
+#   kubectl create configmap s2992811-avp-scripts --from-file=PhD/avp/k8s/scripts
+#   for b in lvbench videomme lvb; do
+#     sed "s/value: BENCH_NAME/value: $b/" PhD/avp/k8s/prepare-data.yaml | kubectl create -f -
+#   done
+#   kubectl logs -f job/<name>
+#
+# lvb (LongVideoBench) is gated on Hugging Face: it needs a token from an account that has
+# accepted the dataset's terms, stored as
+#   kubectl create secret generic s2992811-hf --from-literal=token=<hf_...>
+# (every user of the eidf029ns namespace can read its secrets: use a read-only token).
+# Default-flavor (CPU) quota is small and shared, so the request stays at 500m (CLAUDE.md);
+# the limit lets it burst when the node has spare CPU.
+apiVersion: batch/v1
+kind: Job
+metadata:
+ generateName: avp-prepare-data-
+ labels:
+  kueue.x-k8s.io/queue-name: eidf029ns-user-queue
+  eidf/user: s2992811-infk8s
+spec:
+ backoffLimit: 2                    # resumable: a retry skips finished downloads (4 was reset to 0)
+ activeDeadlineSeconds: 43200
+ ttlSecondsAfterFinished: 86400
+ template:
+  metadata:
+   labels:
+    eidf/user: s2992811-infk8s
+  spec:
+   restartPolicy: Never
+   containers:
+   - name: prepare
+     image: python:3.11-slim
+     command: ["/bin/bash", "-c"]
+     args:
+     - |
+       set -euo pipefail
+       pip install -q --no-cache-dir --root-user-action=ignore "huggingface_hub[hf_xet]>=0.34,<1.0"
+       python /scripts/fetch_avp.py "$AVP_COMMIT" /pvc/ActiveVideoPerception
+       python -u /scripts/prepare_data.py --bench "$BENCH" --data /pvc/data --dl /pvc/dl \
+         --anno-dir /pvc/ActiveVideoPerception/avp/eval_anno
+       df -h /pvc
+     env:
+     - name: BENCH                    # lvbench | videomme | lvb
+       value: BENCH_NAME
+     - name: AVP_COMMIT               # = SalesforceAIResearch/ActiveVideoPerception main on 2026-12-06
+       value: a2b6f2854ee4232be5ce49fe07a02691e413a8df
+     - name: HF_HOME
+       value: /pvc/hf
+     - name: HF_TOKEN
+       valueFrom:
+        secretKeyRef:
+         name: s2992811-hf
+         key: token
+         optional: true
+     - name: PYTHONUNBUFFERED
+       value: "1"
+     resources:
+      requests:
+       cpu: 500m
+       memory: 4Gi
+      limits:
+       cpu: "2"
+       memory: 12Gi
+     volumeMounts:
+     - name: pvc
+       mountPath: /pvc
+     - name: scripts
+       mountPath: /scripts
+   volumes:
+   - name: pvc
+     persistentVolumeClaim:
+      claimName: s2992811-avp
+   - name: scripts
+     configMap:
+      name: s2992811-avp-scripts
