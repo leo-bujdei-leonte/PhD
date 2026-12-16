@@ -219,3 +219,6 @@ __marimo__/
 
 # other
 .vscode
+.env
+avp/results
+vsi-bench/runs

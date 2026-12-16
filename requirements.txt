@@ -2,6 +2,7 @@
 -r ucs-bench/requirements.txt
 -r vsi-bench/requirements.txt
 -r lvbench/requirements.txt
+-r egomemreason/requirements.txt
 
 # Dev tools
 ruff
