@@ -1,0 +1,4 @@
+# inspect_lvbench.py: Tk (bundled with most Python installs) and a GUI build of
+# OpenCV (opencv-python, not opencv-python-headless) to play the videos.
+# pandas only to read lmms-eval's parquet copy of the questions.
+opencv-python>=4.5
