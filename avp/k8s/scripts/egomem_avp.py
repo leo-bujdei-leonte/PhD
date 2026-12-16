@@ -46,13 +46,17 @@ import egomem_common as C  # noqa: E402
 
 MAX_TOKENS = int(os.environ.get("AVP_MAX_TOKENS", 4096))
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", 163840))
-PROMPT_RESERVE = 4000  # the observer prompt without its per-frame timestamp lines (~2.5K measured)
+PROMPT_RESERVE = (
+    4000  # the observer prompt without its per-frame timestamp lines (~2.5K measured)
+)
 USAGE = {"path": None}
 
 
 def frames_that_fit(frame_size: int) -> int:
     """Most frames of side frame_size whose observer call fits MAX_MODEL_LEN (docstring)."""
-    per_frame = (frame_size // 32) ** 2 + 28  # image tokens + vision start/end + its timestamp line
+    per_frame = (
+        frame_size // 32
+    ) ** 2 + 28  # image tokens + vision start/end + its timestamp line
     return (MAX_MODEL_LEN - MAX_TOKENS - PROMPT_RESERVE) // per_frame
 
 
@@ -68,9 +72,17 @@ def _call(content: list, kind: str, temperature: float) -> str:
     if temperature:  # the port always passes 0.0; kept for completeness
         body.update(temperature=float(temperature), top_p=1.0, seed=0)
     out = C.post(body)
-    _log_usage({"t": time.time(), "kind": kind, "images": out.get("frames"), "prompt_tokens": out.get("prompt_tokens"),
-                "completion_tokens": out.get("completion_tokens"), "finish_reason": out.get("finish_reason"),
-                "total_s": round(time.time() - t0, 2)})
+    _log_usage(
+        {
+            "t": time.time(),
+            "kind": kind,
+            "images": out.get("frames"),
+            "prompt_tokens": out.get("prompt_tokens"),
+            "completion_tokens": out.get("completion_tokens"),
+            "finish_reason": out.get("finish_reason"),
+            "total_s": round(time.time() - t0, 2),
+        }
+    )
     return (out["text"] or "").strip()
 
 
@@ -84,8 +96,18 @@ def patch(repo: Path):
         return _call([{"type": "text", "text": prompt}], "text", temperature)
 
     def call_multimodal(client, model, prompt, frame_paths, frame_size):
-        images = [base64.b64encode(agent_loop._frame_bytes_for_model(p, frame_size)[0]).decode() for p in frame_paths]
-        return _call([{"type": "text", "text": prompt}] + [{"type": "image", "b64": b} for b in images], "frames", 0.0)
+        images = [
+            base64.b64encode(
+                agent_loop._frame_bytes_for_model(p, frame_size)[0]
+            ).decode()
+            for p in frame_paths
+        ]
+        return _call(
+            [{"type": "text", "text": prompt}]
+            + [{"type": "image", "b64": b} for b in images],
+            "frames",
+            0.0,
+        )
 
     plan_unclamped = agent_loop.AgenticEvaluator._plan
 
@@ -93,8 +115,15 @@ def patch(repo: Path):
         plan, raw, latency = plan_unclamped(self, ctx)
         cap = frames_that_fit(int(plan.get("frame_size") or 384))
         if plan["max_frames"] > cap:
-            _log_usage({"t": time.time(), "kind": "clamp", "frame_size": plan.get("frame_size"),
-                        "max_frames": plan["max_frames"], "clamped_to": cap})
+            _log_usage(
+                {
+                    "t": time.time(),
+                    "kind": "clamp",
+                    "frame_size": plan.get("frame_size"),
+                    "max_frames": plan["max_frames"],
+                    "clamped_to": cap,
+                }
+            )
             plan.setdefault("max_frames_requested", plan["max_frames"])
             plan["max_frames"] = cap
         return plan, raw, latency
@@ -102,7 +131,9 @@ def patch(repo: Path):
     agent_loop.AgenticEvaluator._plan = plan_within_context
     agent_loop.call_gemini_text = call_text
     agent_loop.call_gemini_multimodal = call_multimodal
-    E.genai = SimpleNamespace(Client=lambda *a, **k: None)  # never used: both calls are replaced
+    E.genai = SimpleNamespace(
+        Client=lambda *a, **k: None
+    )  # never used: both calls are replaced
     return E
 
 
@@ -118,7 +149,9 @@ def done_ids(sdir: Path) -> set:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--repo", required=True, type=Path, help="EgoMemReason checkout")
     ap.add_argument("--ann", required=True)
     ap.add_argument("--index", required=True)
@@ -130,7 +163,9 @@ def main() -> None:
     ap.add_argument("--max-rounds", type=int, default=3)
     ap.add_argument("--total-frame-budget", type=int, default=1024)
     ap.add_argument("--frame-size", type=int, default=384)
-    ap.add_argument("--model", default=os.environ.get("MODEL", "Qwen/Qwen3-VL-8B-Instruct"))
+    ap.add_argument(
+        "--model", default=os.environ.get("MODEL", "Qwen/Qwen3-VL-8B-Instruct")
+    )
     a = ap.parse_args()
 
     qs = C.load_questions(a.ann)
@@ -138,7 +173,9 @@ def main() -> None:
         qs = qs[: a.limit]
     sdir = a.out / f"shard_{a.shard_id:03d}"
     done = done_ids(sdir) if sdir.exists() else set()
-    todo = [q for q in C.shard(qs, a.shard_id, a.num_shards) if q["example_id"] not in done]
+    todo = [
+        q for q in C.shard(qs, a.shard_id, a.num_shards) if q["example_id"] not in done
+    ]
     C.log(f"shard {a.shard_id}/{a.num_shards}: {len(todo)} to run, {len(done)} done")
     if not todo:
         return
@@ -147,11 +184,26 @@ def main() -> None:
     json.dump(todo, open(part / "dataset.json", "w"))
     USAGE["path"] = str(part / "usage.jsonl")
     E.evaluate(
-        dataset_path=str(part / "dataset.json"), frames_index_path=a.index, output_path=str(part / "output.json"),
-        model=a.model, planner_model=None, observer_model=None, reflector_model=None, synthesizer_model=None,
-        api_key="", max_frames=a.max_frames, frame_size=a.frame_size, max_rounds=a.max_rounds,
-        total_frame_budget=a.total_frame_budget, limit=None, num_jobs=1, job_id=0, save_every=1,
-        sleep_sec=0.0, save_frame_paths=False, default_query_type=None,
+        dataset_path=str(part / "dataset.json"),
+        frames_index_path=a.index,
+        output_path=str(part / "output.json"),
+        model=a.model,
+        planner_model=None,
+        observer_model=None,
+        reflector_model=None,
+        synthesizer_model=None,
+        api_key="",
+        max_frames=a.max_frames,
+        frame_size=a.frame_size,
+        max_rounds=a.max_rounds,
+        total_frame_budget=a.total_frame_budget,
+        limit=None,
+        num_jobs=1,
+        job_id=0,
+        save_every=1,
+        sleep_sec=0.0,
+        save_frame_paths=False,
+        default_query_type=None,
     )
 
 

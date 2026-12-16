@@ -93,9 +93,19 @@ def start_gc_ticker(name: str) -> None:
             t0, freed = time.time(), gc.collect()
             n += 1
             if n % 10 == 1:
-                rss = next((ln.split()[1] for ln in open("/proc/self/status") if ln.startswith("VmRSS")), "?")
-                print(f"{time.strftime('%H:%M:%S')} gc-ticker {name}: freed {freed} objects in "
-                      f"{time.time() - t0:.2f}s, RSS {int(rss) / 2**20:.1f} GiB", flush=True)
+                rss = next(
+                    (
+                        ln.split()[1]
+                        for ln in open("/proc/self/status")
+                        if ln.startswith("VmRSS")
+                    ),
+                    "?",
+                )
+                print(
+                    f"{time.strftime('%H:%M:%S')} gc-ticker {name}: freed {freed} objects in "
+                    f"{time.time() - t0:.2f}s, RSS {int(rss) / 2**20:.1f} GiB",
+                    flush=True,
+                )
 
     if GC_PERIOD > 0:
         threading.Thread(target=loop, name="gc-ticker", daemon=True).start()
@@ -115,7 +125,12 @@ EngineCoreProc.run_engine_core = staticmethod(run_engine_core_with_gc)
 
 
 def decode_frames(frames_b64: list[str]) -> np.ndarray:
-    return np.stack([np.asarray(Image.open(io.BytesIO(base64.b64decode(b))).convert("RGB")) for b in frames_b64])
+    return np.stack(
+        [
+            np.asarray(Image.open(io.BytesIO(base64.b64decode(b))).convert("RGB"))
+            for b in frames_b64
+        ]
+    )
 
 
 def decode_images(images_b64: list[str]) -> list[Image.Image]:
@@ -123,7 +138,9 @@ def decode_images(images_b64: list[str]) -> list[Image.Image]:
     for b in images_b64:
         im = Image.open(io.BytesIO(base64.b64decode(b))).convert("RGB")
         if im.width % 32 or im.height % 32:
-            raise ValueError(f"image {im.width}x{im.height}: sides must be multiples of 32")
+            raise ValueError(
+                f"image {im.width}x{im.height}: sides must be multiples of 32"
+            )
         out.append(im)
     return out
 
@@ -133,8 +150,13 @@ def gpu_memory_utilization(headroom_gib: float) -> float:
 
     total = torch.cuda.get_device_properties(0).total_memory / 2**30
     util = round(min(0.92, 1 - headroom_gib / total), 3)
-    log.info("GPU %s: %.1f GiB, %.1f GiB left free -> gpu_memory_utilization %.3f",
-             torch.cuda.get_device_name(0), total, headroom_gib, util)
+    log.info(
+        "GPU %s: %.1f GiB, %.1f GiB left free -> gpu_memory_utilization %.3f",
+        torch.cuda.get_device_name(0),
+        total,
+        headroom_gib,
+        util,
+    )
     return util
 
 
@@ -147,8 +169,11 @@ def build_app(args: argparse.Namespace) -> FastAPI:
             await asyncio.sleep(30)
             idle = time.time() - state["progress"]
             if state["busy"] and idle > STALL_TIMEOUT:
-                log.critical("%d requests in flight, none finished for %.0f s: engine stalled; exiting",
-                             state["busy"], idle)
+                log.critical(
+                    "%d requests in flight, none finished for %.0f s: engine stalled; exiting",
+                    state["busy"],
+                    idle,
+                )
                 os._exit(4)
 
     @asynccontextmanager
@@ -158,11 +183,15 @@ def build_app(args: argparse.Namespace) -> FastAPI:
             AsyncEngineArgs(
                 model=args.model,
                 max_model_len=args.max_model_len,
-                gpu_memory_utilization=args.gpu_memory_utilization or gpu_memory_utilization(args.gpu_headroom_gib),
+                gpu_memory_utilization=args.gpu_memory_utilization
+                or gpu_memory_utilization(args.gpu_headroom_gib),
                 max_num_seqs=args.max_num_seqs,
                 # AVP's regions are joined into one video per request (avp_local.py), so one
                 # video item may use the whole context; vLLM sizes its encoder cache from this.
-                limit_mm_per_prompt={"video": args.max_videos, "image": args.max_images},
+                limit_mm_per_prompt={
+                    "video": args.max_videos,
+                    "image": args.max_images,
+                },
                 mm_processor_kwargs={"do_resize": False},
                 mm_processor_cache_gb=args.mm_processor_cache_gb,
                 seed=args.seed,
@@ -220,7 +249,9 @@ def build_app(args: argparse.Namespace) -> FastAPI:
         if not body.get("content"):
             content.append({"type": "text", "text": body["prompt"]})
         inputs["prompt"] = state["processor"].apply_chat_template(
-            [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True
+            [{"role": "user", "content": content}],
+            tokenize=False,
+            add_generation_prompt=True,
         )
         sp = SamplingParams(
             max_tokens=int(body.get("max_tokens", 4096)),
@@ -239,7 +270,9 @@ def build_app(args: argparse.Namespace) -> FastAPI:
             final = None
             async for out in state["engine"].generate(inputs, sp, rid):
                 final = out
-        except ValueError as e:  # input validation, e.g. prompt longer than max_model_len
+        except (
+            ValueError
+        ) as e:  # input validation, e.g. prompt longer than max_model_len
             log.warning("rejected %s: %s", rid, e)
             return JSONResponse(status_code=400, content={"error": str(e)})
         except Exception as e:  # engine errors; the client retries
@@ -262,8 +295,13 @@ def build_app(args: argparse.Namespace) -> FastAPI:
         }
         log.info(
             "req %d frames=%d prompt=%d out=%d finish=%s %.1fs in_flight=%d",
-            state["n"], n_frames, res["prompt_tokens"], res["completion_tokens"], o.finish_reason,
-            time.time() - t0, state["busy"],
+            state["n"],
+            n_frames,
+            res["prompt_tokens"],
+            res["completion_tokens"],
+            o.finish_reason,
+            time.time() - t0,
+            state["busy"],
         )
         return res
 
@@ -271,21 +309,49 @@ def build_app(args: argparse.Namespace) -> FastAPI:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--model", default="Qwen/Qwen3-VL-8B-Instruct")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-model-len", type=int, default=49152)
-    ap.add_argument("--gpu-memory-utilization", type=float, default=None, help="default: from --gpu-headroom-gib")
-    ap.add_argument("--gpu-headroom-gib", type=float, default=float(os.environ.get("GPU_HEADROOM_GIB", 10)))
+    ap.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=None,
+        help="default: from --gpu-headroom-gib",
+    )
+    ap.add_argument(
+        "--gpu-headroom-gib",
+        type=float,
+        default=float(os.environ.get("GPU_HEADROOM_GIB", 10)),
+    )
     ap.add_argument("--max-num-seqs", type=int, default=32)
-    ap.add_argument("--max-videos", type=int, default=int(os.environ.get("MAX_VIDEOS", 1)), help="per request")
-    ap.add_argument("--max-images", type=int, default=int(os.environ.get("MAX_IMAGES", 0)), help="per request")
+    ap.add_argument(
+        "--max-videos",
+        type=int,
+        default=int(os.environ.get("MAX_VIDEOS", 1)),
+        help="per request",
+    )
+    ap.add_argument(
+        "--max-images",
+        type=int,
+        default=int(os.environ.get("MAX_IMAGES", 0)),
+        help="per request",
+    )
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--mm-processor-cache-gb", type=float, default=float(os.environ.get("MM_PROCESSOR_CACHE_GB", 0)),
-                    help="vLLM's processed-input cache; 0 = off (see docstring)")
+    ap.add_argument(
+        "--mm-processor-cache-gb",
+        type=float,
+        default=float(os.environ.get("MM_PROCESSOR_CACHE_GB", 0)),
+        help="vLLM's processed-input cache; 0 = off (see docstring)",
+    )
     args = ap.parse_args()
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
     uvicorn.run(build_app(args), host=args.host, port=args.port, log_level="warning")
 
 

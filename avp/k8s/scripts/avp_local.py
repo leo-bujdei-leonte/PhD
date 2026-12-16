@@ -86,7 +86,9 @@ DECODE_THREADS = int(os.environ.get("AVP_DECODE_THREADS", 2))
 SNAP_MIN_STEP = float(os.environ.get("AVP_SNAP_MIN_STEP", 2.0))
 FRAME_CACHE = os.environ.get("AVP_FRAME_CACHE", "")
 JPEG_QUALITY = 90
-TIMESTAMP_TOKENS_PER_FRAME = 6  # "<12.5 seconds>" + vision start/end, per pair of frames ~ 12
+TIMESTAMP_TOKENS_PER_FRAME = (
+    6  # "<12.5 seconds>" + vision start/end, per pair of frames ~ 12
+)
 
 
 def _log_usage(rec: dict) -> None:
@@ -120,8 +122,13 @@ class FrameSampler:
             else:
                 dur = (s.frames or 0) / fps
             nframes = int(s.frames) if s.frames else int(dur * fps)
-            inf = SimpleNamespace(fps=fps, duration=dur, nframes=max(nframes, 1),
-                                  width=s.codec_context.width, height=s.codec_context.height)
+            inf = SimpleNamespace(
+                fps=fps,
+                duration=dur,
+                nframes=max(nframes, 1),
+                width=s.codec_context.width,
+                height=s.codec_context.height,
+            )
         with self._lock:
             self._info[src] = inf
         return inf
@@ -133,7 +140,9 @@ class FrameSampler:
         return max(32, int(w * scale // 32) * 32), max(32, int(h * scale // 32) * 32)
 
     def _video_dir(self, src: str) -> str:
-        return os.path.join(self.cache_dir, hashlib.sha1(os.path.abspath(src).encode()).hexdigest()[:16])
+        return os.path.join(
+            self.cache_dir, hashlib.sha1(os.path.abspath(src).encode()).hexdigest()[:16]
+        )
 
     def _cache_path(self, src: str, size: tuple[int, int], idx: int) -> str:
         return os.path.join(self._video_dir(src), f"{size[0]}x{size[1]}", f"{idx}.jpg")
@@ -153,7 +162,13 @@ class FrameSampler:
             with av.open(src) as c:
                 s = c.streams.video[0]
                 tb, t0 = s.time_base, s.start_time or 0
-                kf = sorted({round((p.pts - t0) * tb * fps) for p in c.demux(s) if p.is_keyframe and p.pts is not None})
+                kf = sorted(
+                    {
+                        round((p.pts - t0) * tb * fps)
+                        for p in c.demux(s)
+                        if p.is_keyframe and p.pts is not None
+                    }
+                )
             if self.cache_dir:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 tmp = f"{path}.{os.getpid()}.tmp"
@@ -164,7 +179,9 @@ class FrameSampler:
             self._kf[src] = kf
         return kf
 
-    def _decode(self, src: str, indices: list[int], size: tuple[int, int], fps: float) -> dict[int, bytes]:
+    def _decode(
+        self, src: str, indices: list[int], size: tuple[int, int], fps: float
+    ) -> dict[int, bytes]:
         """JPEG bytes for each frame index (sorted, unique).
 
         Seeks whenever a keyframe lies between the last decoded frame and the next target, so a
@@ -185,11 +202,20 @@ class FrameSampler:
                 k = bisect.bisect_right(kf, tgt) - 1
                 if it is None or (k >= 0 and kf[k] > cur + 1):
                     # half a frame past the target, so rounding never lands on the keyframe before
-                    c.seek(int((tgt + 0.5) / fps / tb) + t0, stream=s, backward=True, any_frame=False)
+                    c.seek(
+                        int((tgt + 0.5) / fps / tb) + t0,
+                        stream=s,
+                        backward=True,
+                        any_frame=False,
+                    )
                     it = c.decode(s)
                 got = False
                 for frame in it:
-                    cur = round((frame.pts - t0) * tb * fps) if frame.pts is not None else cur + 1
+                    cur = (
+                        round((frame.pts - t0) * tb * fps)
+                        if frame.pts is not None
+                        else cur + 1
+                    )
                     last = frame
                     if cur >= tgt:
                         got = True
@@ -203,7 +229,9 @@ class FrameSampler:
                     i += 1
         return out
 
-    def sample(self, src: str, indices: list[int], size: tuple[int, int]) -> list[bytes]:
+    def sample(
+        self, src: str, indices: list[int], size: tuple[int, int]
+    ) -> list[bytes]:
         inf = self.info(src)
         want = sorted(set(indices))
         have: dict[int, bytes] = {}
@@ -232,7 +260,9 @@ def _jpeg(frame, size: tuple[int, int]) -> bytes:
     import io
 
     buf = io.BytesIO()
-    frame.to_image(width=size[0], height=size[1]).save(buf, format="JPEG", quality=JPEG_QUALITY)
+    frame.to_image(width=size[0], height=size[1]).save(
+        buf, format="JPEG", quality=JPEG_QUALITY
+    )
     return buf.getvalue()
 
 
@@ -259,7 +289,7 @@ def _resolution(config) -> str:
 
 
 def _video_part(file_uri: str, vm) -> dict:
-    path = file_uri[len("local:"):] if file_uri.startswith("local:") else file_uri
+    path = file_uri[len("local:") :] if file_uri.startswith("local:") else file_uri
     if path.endswith(CLIP_SUFFIX):
         with open(path) as f:
             clip = json.load(f)
@@ -281,7 +311,9 @@ def _video_part(file_uri: str, vm) -> dict:
 def build_video(parts: list[dict], resolution: str) -> dict:
     src = parts[0]["src"]
     if any(p["src"] != src for p in parts):  # AVP's regions always come from one video
-        raise RuntimeError(f"one call with several source videos: {sorted({p['src'] for p in parts})}")
+        raise RuntimeError(
+            f"one call with several source videos: {sorted({p['src'] for p in parts})}"
+        )
     inf = SAMPLER.info(src)
     size = FrameSampler.frame_size(inf.width, inf.height, PIXELS[resolution])
     per_frame = (size[0] // 32) * (size[1] // 32) / 2 + TIMESTAMP_TOKENS_PER_FRAME
@@ -294,11 +326,14 @@ def build_video(parts: list[dict], resolution: str) -> dict:
         step = (p["end"] - p["start"]) / n
         kf = SAMPLER.keyframes(src) if SNAP_MIN_STEP and step >= SNAP_MIN_STEP else []
         for k in range(n):
-            lo, hi = (p["start"] + k * step) * inf.fps, (p["start"] + (k + 1) * step) * inf.fps
+            lo, hi = (
+                (p["start"] + k * step) * inf.fps,
+                (p["start"] + (k + 1) * step) * inf.fps,
+            )
             mid = int((lo + hi) / 2)
             # the bin's keyframe nearest its centre, if it has one (decoding it needs no other frame)
             j = bisect.bisect_left(kf, mid)
-            near = [f for f in kf[max(0, j - 1): j + 1] if lo <= f < hi]
+            near = [f for f in kf[max(0, j - 1) : j + 1] if lo <= f < hi]
             idx = min(near, key=lambda f: abs(f - mid)) if near else mid
             indices.append(min(inf.nframes - 1, idx))
     jpegs = SAMPLER.sample(src, indices, size)
@@ -320,7 +355,9 @@ def _post(body: dict) -> dict:
             if r.status_code == 200:
                 return r.json()
             if 400 <= r.status_code < 500:  # same input fails again: not retryable
-                raise RuntimeError(f"400 INVALID_ARGUMENT (local Qwen3-VL server): {r.text[:500]}")
+                raise RuntimeError(
+                    f"400 INVALID_ARGUMENT (local Qwen3-VL server): {r.text[:500]}"
+                )
             err = f"{r.status_code}: {r.text[:300]}"
         except requests.RequestException as e:
             err = repr(e)
@@ -335,8 +372,11 @@ class LocalGenAIClient:
 
     def __init__(self, *args, **kwargs):
         self.models = SimpleNamespace(generate_content=self.generate_content)
-        self.files = SimpleNamespace(upload=_fake_upload, get=lambda name: _fake_file(name),
-                                     delete=lambda name: None)
+        self.files = SimpleNamespace(
+            upload=_fake_upload,
+            get=lambda name: _fake_file(name),
+            delete=lambda name: None,
+        )
 
     def generate_content(self, model, contents, config=None):
         from google.genai import types
@@ -353,7 +393,9 @@ class LocalGenAIClient:
                 elif isinstance(p, types.Part) and p.file_data is not None:
                     parts.append(_video_part(p.file_data.file_uri, p.video_metadata))
                 else:
-                    raise RuntimeError(f"unsupported content for the local backend: {type(p)}")
+                    raise RuntimeError(
+                        f"unsupported content for the local backend: {type(p)}"
+                    )
         prompt = "\n\n".join(texts)
         res = _resolution(config)
         body = {"prompt": prompt, "max_tokens": MAX_TOKENS, **SAMPLING}
@@ -362,35 +404,67 @@ class LocalGenAIClient:
             body["video"] = build_video(parts, res)
             size = body["video"].pop("_size")
         decode_s = time.time() - t0
-        seed_src = prompt + json.dumps(body.get("video", {}).get("frames_indices", [])) + os.environ.get("AVP_SEED_SALT", "")
+        seed_src = (
+            prompt
+            + json.dumps(body.get("video", {}).get("frames_indices", []))
+            + os.environ.get("AVP_SEED_SALT", "")
+        )
         body["seed"] = zlib.crc32(seed_src.encode()) & 0x7FFFFFFF
         out = _post(body)
-        _log_usage({
-            "t": time.time(), "model": model, "video": bool(parts),
-            "parts": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in p.items() if k != "src"} for p in parts],
-            "resolution": res if parts else None, "frame_size": list(size) if parts else None,
-            "frames": out.get("frames"), "prompt_tokens": out.get("prompt_tokens"),
-            "completion_tokens": out.get("completion_tokens"), "finish_reason": out.get("finish_reason"),
-            "decode_s": round(decode_s, 2), "total_s": round(time.time() - t0, 2),
-        })
+        _log_usage(
+            {
+                "t": time.time(),
+                "model": model,
+                "video": bool(parts),
+                "parts": [
+                    {
+                        k: (round(v, 2) if isinstance(v, float) else v)
+                        for k, v in p.items()
+                        if k != "src"
+                    }
+                    for p in parts
+                ],
+                "resolution": res if parts else None,
+                "frame_size": list(size) if parts else None,
+                "frames": out.get("frames"),
+                "prompt_tokens": out.get("prompt_tokens"),
+                "completion_tokens": out.get("completion_tokens"),
+                "finish_reason": out.get("finish_reason"),
+                "decode_s": round(decode_s, 2),
+                "total_s": round(time.time() - t0, 2),
+            }
+        )
         return SimpleNamespace(text=out["text"], usage_metadata=out)
 
 
 def _fake_file(path: str):
-    return SimpleNamespace(name=path, uri="local:" + os.path.abspath(path), state=SimpleNamespace(name="ACTIVE"))
+    return SimpleNamespace(
+        name=path,
+        uri="local:" + os.path.abspath(path),
+        state=SimpleNamespace(name="ACTIVE"),
+    )
 
 
 def _fake_upload(file, config=None):
     return _fake_file(str(file))
 
 
-def _virtual_clip(video_path, start_time, end_time, clip_name=None, temp_dir=None, debug=True):
+def _virtual_clip(
+    video_path, start_time, end_time, clip_name=None, temp_dir=None, debug=True
+):
     temp_dir = temp_dir or os.path.join(os.path.dirname(video_path), "temp_clips")
     os.makedirs(temp_dir, exist_ok=True)
     name = clip_name or f"clip_{start_time:.1f}_{end_time:.1f}"
     path = os.path.join(temp_dir, name + CLIP_SUFFIX)
     with open(path, "w") as f:
-        json.dump({"src": os.path.abspath(video_path), "start": float(start_time), "end": float(end_time)}, f)
+        json.dump(
+            {
+                "src": os.path.abspath(video_path),
+                "start": float(start_time),
+                "end": float(end_time),
+            },
+            f,
+        )
     return path
 
 
@@ -402,13 +476,17 @@ def patch_avp(repo: str) -> None:
     genai.Client = LocalGenAIClient
     M.genai.Client = LocalGenAIClient
     M.INLINE_VIDEO_SIZE_LIMIT_BYTES = -1
-    M.GeminiClient._get_or_upload_file = lambda self, video_path, mime_type: _fake_file(video_path)
+    M.GeminiClient._get_or_upload_file = lambda self, video_path, mime_type: _fake_file(
+        video_path
+    )
     M.create_video_clip = _virtual_clip
 
 
 # --------------------------------------------------------------------------- shard runner
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--repo", required=True, help="ActiveVideoPerception checkout")
     ap.add_argument("--ann", required=True)
     ap.add_argument("--out", required=True, help="run directory (shared by all shards)")
@@ -417,8 +495,12 @@ def main() -> None:
     ap.add_argument("--config", required=True)
     ap.add_argument("--max-turns", type=int, default=3)
     ap.add_argument("--tau", type=float, default=0.7)
-    ap.add_argument("--limit", type=int, default=0, help="only the first N samples of --ann")
-    ap.add_argument("--timeout", type=int, default=1800, help="per-sample timeout (s), 0 = none")
+    ap.add_argument(
+        "--limit", type=int, default=0, help="only the first N samples of --ann"
+    )
+    ap.add_argument(
+        "--timeout", type=int, default=1800, help="per-sample timeout (s), 0 = none"
+    )
     ap.add_argument("--retry-errors", action="store_true")
     a = ap.parse_args()
 
@@ -435,7 +517,10 @@ def main() -> None:
         todo = [i for i in mine if i in latest and "error" in latest[i]]
     else:
         todo = [i for i in mine if i not in latest]
-    print(f"shard {a.shard_id}/{a.num_shards}: {len(mine)} samples, {len(latest)} done, {len(todo)} to run", flush=True)
+    print(
+        f"shard {a.shard_id}/{a.num_shards}: {len(mine)} samples, {len(latest)} done, {len(todo)} to run",
+        flush=True,
+    )
     if not todo:
         return
     k = len(list(sdir.glob("part_*")))
@@ -445,8 +530,15 @@ def main() -> None:
     json.dump(todo, open(part / "indices.json", "w"))
     os.environ["AVP_USAGE_LOG"] = str(part / "usage.jsonl")
     os.environ.setdefault("AVP_SEED_SALT", f"part{k}")
-    evaluate_dataset(str(part / "ann.json"), str(part), a.config, None, a.max_turns,
-                     timeout_per_sample=a.timeout or None, confidence_threshold=a.tau)
+    evaluate_dataset(
+        str(part / "ann.json"),
+        str(part),
+        a.config,
+        None,
+        a.max_turns,
+        timeout_per_sample=a.timeout or None,
+        confidence_threshold=a.tau,
+    )
 
 
 if __name__ == "__main__":

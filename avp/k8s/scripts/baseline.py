@@ -31,9 +31,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import avp_local as A  # noqa: E402
 from merge_results import load_shard_results  # noqa: E402
 
-PROMPT = ("Select the best answer to the following multiple-choice question based on the video. "
-          "Respond with only the letter ({letters}) of the correct option.\n{question}\n{options}\n"
-          "The best answer is:")
+PROMPT = (
+    "Select the best answer to the following multiple-choice question based on the video. "
+    "Respond with only the letter ({letters}) of the correct option.\n{question}\n{options}\n"
+    "The best answer is:"
+)
 
 
 def ground_truth(s: dict) -> str:
@@ -43,45 +45,83 @@ def ground_truth(s: dict) -> str:
 
 def first_letter(text: str, n: int) -> str:
     letters = "".join(chr(65 + k) for k in range(n))
-    m = re.search(rf"\b([{letters}])\b", text.strip().upper()) or re.search(rf"([{letters}])", text.strip().upper())
+    m = re.search(rf"\b([{letters}])\b", text.strip().upper()) or re.search(
+        rf"([{letters}])", text.strip().upper()
+    )
     return m.group(1) if m else ""
 
 
 def answer(s: dict, frames: int, resolution: str, max_tokens: int) -> dict:
     opts = s.get("options", [])
-    prompt = PROMPT.format(letters=", ".join(chr(65 + k) for k in range(len(opts))),
-                           question=s["question"], options="\n".join(opts))
+    prompt = PROMPT.format(
+        letters=", ".join(chr(65 + k) for k in range(len(opts))),
+        question=s["question"],
+        options="\n".join(opts),
+    )
     dur = A.SAMPLER.info(s["path"]).duration
     t0 = time.time()
-    video = A.build_video([{"src": s["path"], "start": 0.0, "end": dur, "fps": frames / dur}], resolution)
+    video = A.build_video(
+        [{"src": s["path"], "start": 0.0, "end": dur, "fps": frames / dur}], resolution
+    )
     size = video.pop("_size")
     decode_s = time.time() - t0
     body = {"prompt": prompt, "video": video, "max_tokens": max_tokens, **A.SAMPLING}
-    body["seed"] = zlib.crc32((prompt + json.dumps(video["frames_indices"])).encode()) & 0x7FFFFFFF
+    body["seed"] = (
+        zlib.crc32((prompt + json.dumps(video["frames_indices"])).encode()) & 0x7FFFFFFF
+    )
     out = A._post(body)
-    A._log_usage({
-        "t": time.time(), "model": "baseline", "video": True, "parts": [{"start": 0.0, "end": round(dur, 2), "fps": round(frames / dur, 4)}],
-        "resolution": resolution, "frame_size": list(size), "frames": out.get("frames"),
-        "prompt_tokens": out.get("prompt_tokens"), "completion_tokens": out.get("completion_tokens"),
-        "finish_reason": out.get("finish_reason"), "decode_s": round(decode_s, 2), "total_s": round(time.time() - t0, 2),
-    })
+    A._log_usage(
+        {
+            "t": time.time(),
+            "model": "baseline",
+            "video": True,
+            "parts": [
+                {"start": 0.0, "end": round(dur, 2), "fps": round(frames / dur, 4)}
+            ],
+            "resolution": resolution,
+            "frame_size": list(size),
+            "frames": out.get("frames"),
+            "prompt_tokens": out.get("prompt_tokens"),
+            "completion_tokens": out.get("completion_tokens"),
+            "finish_reason": out.get("finish_reason"),
+            "decode_s": round(decode_s, 2),
+            "total_s": round(time.time() - t0, 2),
+        }
+    )
     pred = first_letter(out["text"], len(opts))
     gt = ground_truth(s)
-    return {"video_id": s.get("video_id"), "question": s["question"], "ground_truth": gt, "predicted": pred,
-            "response": out["text"], "correct": bool(pred) and pred == gt.upper(), "num_rounds": 1}
+    return {
+        "video_id": s.get("video_id"),
+        "question": s["question"],
+        "ground_truth": gt,
+        "predicted": pred,
+        "response": out["text"],
+        "correct": bool(pred) and pred == gt.upper(),
+        "num_rounds": 1,
+    }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--ann", required=True)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--shard-id", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--frames", type=int, default=int(os.environ.get("BASELINE_FRAMES", 512)))
-    ap.add_argument("--resolution", default=os.environ.get("BASELINE_RES", "low"), choices=["low", "medium", "high"])
+    ap.add_argument(
+        "--frames", type=int, default=int(os.environ.get("BASELINE_FRAMES", 512))
+    )
+    ap.add_argument(
+        "--resolution",
+        default=os.environ.get("BASELINE_RES", "low"),
+        choices=["low", "medium", "high"],
+    )
     ap.add_argument("--max-tokens", type=int, default=64)
-    ap.add_argument("--retry-errors", action="store_true")  # errored questions are always retried
+    ap.add_argument(
+        "--retry-errors", action="store_true"
+    )  # errored questions are always retried
     a = ap.parse_args()
 
     ann = json.load(open(a.ann))
@@ -89,9 +129,14 @@ def main() -> None:
         ann = ann[: a.limit]
     sdir = a.out / f"shard_{a.shard_id:03d}"
     done = {i for i, r in load_shard_results(sdir).items() if "error" not in r}
-    todo = [i for i in range(len(ann)) if i % a.num_shards == a.shard_id and i not in done]
-    print(f"shard {a.shard_id}/{a.num_shards}: {len(todo)} to run, {len(done)} done; "
-          f"{a.frames} frames at {a.resolution}", flush=True)
+    todo = [
+        i for i in range(len(ann)) if i % a.num_shards == a.shard_id and i not in done
+    ]
+    print(
+        f"shard {a.shard_id}/{a.num_shards}: {len(todo)} to run, {len(done)} done; "
+        f"{a.frames} frames at {a.resolution}",
+        flush=True,
+    )
     if not todo:
         return
     k = len(list(sdir.glob("part_*"))) if sdir.exists() else 0
@@ -104,13 +149,22 @@ def main() -> None:
         for n, i in enumerate(todo, 1):
             try:
                 r = answer(ann[i], a.frames, a.resolution, a.max_tokens)
-            except Exception as e:  # recorded like AVP does; merge_results counts it as wrong
-                r = {"video_id": ann[i].get("video_id"), "error": repr(e)[:500], "correct": False}
+            except (
+                Exception
+            ) as e:  # recorded like AVP does; merge_results counts it as wrong
+                r = {
+                    "video_id": ann[i].get("video_id"),
+                    "error": repr(e)[:500],
+                    "correct": False,
+                }
             correct += bool(r.get("correct"))
             f.write(json.dumps(r) + "\n")
             f.flush()
-            print(f"[{n}/{len(todo)}] q{i} pred={r.get('predicted')} gt={r.get('ground_truth')} "
-                  f"{'ok' if r.get('correct') else 'x'}  running {correct}/{n}", flush=True)
+            print(
+                f"[{n}/{len(todo)}] q{i} pred={r.get('predicted')} gt={r.get('ground_truth')} "
+                f"{'ok' if r.get('correct') else 'x'}  running {correct}/{n}",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

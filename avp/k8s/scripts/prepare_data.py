@@ -81,7 +81,14 @@ class FlushingWriter:
         self.f.close()
 
 
-def download(repo: str, filename: str, dl: Path, attempts: int = 8, size: int | None = None, quiet: bool = False) -> Path:
+def download(
+    repo: str,
+    filename: str,
+    dl: Path,
+    attempts: int = 8,
+    size: int | None = None,
+    quiet: bool = False,
+) -> Path:
     """Stream one file of a dataset repo to dl/filename, resuming a partial download."""
     t = time.time()
     url = hf_hub_url(repo, filename, repo_type="dataset")
@@ -105,7 +112,9 @@ def download(repo: str, filename: str, dl: Path, attempts: int = 8, size: int | 
             if tmp.stat().st_size == size:
                 break
         except (requests.RequestException, OSError) as e:
-            log(f"{filename}: attempt {attempt + 1} failed at {pos / 1e9:.1f} GB: {e!r}")
+            log(
+                f"{filename}: attempt {attempt + 1} failed at {pos / 1e9:.1f} GB: {e!r}"
+            )
             time.sleep(min(60, 5 * 2**attempt))
     if not tmp.exists() or tmp.stat().st_size != size:
         raise IOError(f"could not download {filename}")
@@ -159,7 +168,9 @@ class ConcatFile(io.RawIOBase):
         i = max(k for k, s in enumerate(self.starts) if s <= self.pos)
         f = self.files[i]
         f.seek(self.pos - self.starts[i])
-        n = f.readinto(memoryview(b)[: min(len(b), self.sizes[i] - (self.pos - self.starts[i]))])
+        n = f.readinto(
+            memoryview(b)[: min(len(b), self.sizes[i] - (self.pos - self.starts[i]))]
+        )
         self.pos += n
         return n
 
@@ -212,18 +223,30 @@ class PartStream(io.RawIOBase):
 
 
 def needed_basenames(anno_dir: Path, ann_file: str) -> set[str]:
-    return {os.path.basename(s["path"]) for s in json.load(open(anno_dir / ann_file)) if s.get("path")}
+    return {
+        os.path.basename(s["path"])
+        for s in json.load(open(anno_dir / ann_file))
+        if s.get("path")
+    }
 
 
 def lvbench(data: Path, dl: Path, anno_dir: Path) -> None:
     repo = "AIWinter/LVBench"
     out = data / "LVBench"
-    parts = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith("all_videos_split.zip."))
+    parts = sorted(
+        f
+        for f in HfApi().list_repo_files(repo, repo_type="dataset")
+        if f.startswith("all_videos_split.zip.")
+    )
     log(f"{repo}: {len(parts)} parts")
     paths = [download(repo, p, dl / "LVBench") for p in parts]
     need = needed_basenames(anno_dir, "eval_lvbench.json")
     with zipfile.ZipFile(io.BufferedReader(ConcatFile(paths), 16 << 20)) as z:
-        members = [m for m in z.infolist() if not m.is_dir() and m.filename.lower().endswith(VIDEO_EXT)]
+        members = [
+            m
+            for m in z.infolist()
+            if not m.is_dir() and m.filename.lower().endswith(VIDEO_EXT)
+        ]
         log(f"zip holds {len(members)} videos; annotation uses {len(need)}")
         for m in members:
             dest = out / m.filename
@@ -233,14 +256,22 @@ def lvbench(data: Path, dl: Path, anno_dir: Path) -> None:
                 copy_member(src, dest, m.file_size)
     got = {p.name for p in out.rglob("*") if p.suffix.lower() in VIDEO_EXT}
     missing = need - got
-    log(f"{len(got)} videos in {out}; {len(missing)} used by the annotation are missing {sorted(missing)[:10]}")
-    shutil.rmtree(dl / "LVBench", ignore_errors=True)  # the parts, and hf_hub_download leftovers
+    log(
+        f"{len(got)} videos in {out}; {len(missing)} used by the annotation are missing {sorted(missing)[:10]}"
+    )
+    shutil.rmtree(
+        dl / "LVBench", ignore_errors=True
+    )  # the parts, and hf_hub_download leftovers
 
 
 def videomme(data: Path, dl: Path, anno_dir: Path) -> None:
     repo = "lmms-lab/Video-MME"
     out = data / "VideoMME"
-    chunks = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith("videos_chunked_") and f.endswith(".zip"))
+    chunks = sorted(
+        f
+        for f in HfApi().list_repo_files(repo, repo_type="dataset")
+        if f.startswith("videos_chunked_") and f.endswith(".zip")
+    )
     log(f"{repo}: {len(chunks)} chunks")
     (dl / "VideoMME").mkdir(parents=True, exist_ok=True)
     for c in chunks:
@@ -262,15 +293,23 @@ def videomme(data: Path, dl: Path, anno_dir: Path) -> None:
     shutil.rmtree(dl / "VideoMME", ignore_errors=True)
     got = {p.stem for p in out.rglob("*") if p.suffix.lower() in VIDEO_EXT}
     need = {s["videoID"] for s in json.load(open(anno_dir / "eval_videomme.json"))}
-    log(f"{len(got)} videos in {out}; {len(need - got)} used by the annotation are missing {sorted(need - got)[:10]}")
+    log(
+        f"{len(got)} videos in {out}; {len(need - got)} used by the annotation are missing {sorted(need - got)[:10]}"
+    )
 
 
 def lvb(data: Path, dl: Path, anno_dir: Path) -> None:
     repo = "longvideobench/LongVideoBench"
     out = data / "LongVideoBench"
-    parts = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith("videos.tar.part."))
+    parts = sorted(
+        f
+        for f in HfApi().list_repo_files(repo, repo_type="dataset")
+        if f.startswith("videos.tar.part.")
+    )
     need = needed_basenames(anno_dir, "eval_lvb.json")
-    log(f"{repo}: {len(parts)} parts; keeping the {len(need)} videos eval_lvb.json uses")
+    log(
+        f"{repo}: {len(parts)} parts; keeping the {len(need)} videos eval_lvb.json uses"
+    )
     (dl / "LongVideoBench").mkdir(parents=True, exist_ok=True)
     kept = 0
     stream = io.BufferedReader(PartStream(repo, parts, dl / "LongVideoBench"), 16 << 20)
@@ -285,7 +324,9 @@ def lvb(data: Path, dl: Path, anno_dir: Path) -> None:
             if kept % 100 == 0:
                 log(f"{kept} videos kept")
     got = {p.name for p in out.rglob("*") if p.suffix.lower() in VIDEO_EXT}
-    log(f"{len(got)} videos in {out}; {len(need - got)} used by the annotation are missing {sorted(need - got)[:10]}")
+    log(
+        f"{len(got)} videos in {out}; {len(need - got)} used by the annotation are missing {sorted(need - got)[:10]}"
+    )
 
 
 def egolife(data: Path, dl: Path, anno_dir: Path, threads: int = 16) -> None:
@@ -295,11 +336,25 @@ def egolife(data: Path, dl: Path, anno_dir: Path, threads: int = 16) -> None:
     out = data / "EgoLife"
     api = HfApi()
     files = []
-    for ident in ("A1_JAKE", "A2_ALICE", "A3_TASHA", "A4_LUCIA", "A5_KATRINA", "A6_SHURE"):
-        files += [(f.path, f.size) for f in api.list_repo_tree(repo, path_in_repo=ident, repo_type="dataset", recursive=True)
-                  if getattr(f, "size", None) and f.path.lower().endswith(".mp4")]
+    for ident in (
+        "A1_JAKE",
+        "A2_ALICE",
+        "A3_TASHA",
+        "A4_LUCIA",
+        "A5_KATRINA",
+        "A6_SHURE",
+    ):
+        files += [
+            (f.path, f.size)
+            for f in api.list_repo_tree(
+                repo, path_in_repo=ident, repo_type="dataset", recursive=True
+            )
+            if getattr(f, "size", None) and f.path.lower().endswith(".mp4")
+        ]
     todo = [(p, s) for p, s in files if not have(out / p, s)]
-    log(f"{repo}: {len(files)} clips, {sum(s for _, s in files) / 1e9:.0f} GB; {len(todo)} to download")
+    log(
+        f"{repo}: {len(files)} clips, {sum(s for _, s in files) / 1e9:.0f} GB; {len(todo)} to download"
+    )
     done, nbytes, t0 = 0, 0, time.time()
     with ThreadPoolExecutor(threads) as ex:
         futs = {ex.submit(download, repo, p, out, 8, s, True): (p, s) for p, s in todo}
@@ -308,22 +363,37 @@ def egolife(data: Path, dl: Path, anno_dir: Path, threads: int = 16) -> None:
             done += 1
             nbytes += futs[f][1]
             if done % 500 == 0 or done == len(todo):
-                log(f"{done}/{len(todo)} clips, {nbytes / 1e9:.0f} GB, {nbytes / 1e6 / (time.time() - t0):.0f} MB/s")
+                log(
+                    f"{done}/{len(todo)} clips, {nbytes / 1e9:.0f} GB, {nbytes / 1e6 / (time.time() - t0):.0f} MB/s"
+                )
     missing = [p for p, s in files if not have(out / p, s)]
-    log(f"{len(files) - len(missing)}/{len(files)} clips on disk; missing {missing[:5]}")
+    log(
+        f"{len(files) - len(missing)}/{len(files)} clips on disk; missing {missing[:5]}"
+    )
     if missing:
         raise IOError(f"{len(missing)} clips missing")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bench", required=True, choices=["lvbench", "videomme", "lvb", "egolife"])
-    ap.add_argument("--threads", type=int, default=16, help="egolife: parallel downloads")
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument(
+        "--bench", required=True, choices=["lvbench", "videomme", "lvb", "egolife"]
+    )
+    ap.add_argument(
+        "--threads", type=int, default=16, help="egolife: parallel downloads"
+    )
     ap.add_argument("--data", default="/pvc/data", type=Path)
     ap.add_argument("--dl", default="/pvc/dl", type=Path)
     ap.add_argument("--anno-dir", required=True, type=Path)
     a = ap.parse_args()
-    dirname = {"lvbench": "LVBench", "videomme": "VideoMME", "lvb": "LongVideoBench", "egolife": "EgoLife"}[a.bench]
+    dirname = {
+        "lvbench": "LVBench",
+        "videomme": "VideoMME",
+        "lvb": "LongVideoBench",
+        "egolife": "EgoLife",
+    }[a.bench]
     marker = a.data / dirname / ".complete"
     if marker.exists():
         log(f"{marker} exists; nothing to do")
@@ -332,7 +402,9 @@ def main() -> None:
     if a.bench == "egolife":
         egolife(a.data, a.dl, a.anno_dir, a.threads)
     else:
-        {"lvbench": lvbench, "videomme": videomme, "lvb": lvb}[a.bench](a.data, a.dl, a.anno_dir)
+        {"lvbench": lvbench, "videomme": videomme, "lvb": lvb}[a.bench](
+            a.data, a.dl, a.anno_dir
+        )
     marker.touch()
     log("done")
 

@@ -23,6 +23,7 @@ What changes, and why the output cannot:
 Inputs the upstream functions would reject (wrong ndim or shape) go to the upstream functions.
 Verified bit-identical against upstream on real frames: see verify_fast_color.py.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -31,7 +32,9 @@ from directme.perception import color_attributes as _ca
 
 _orig_hist = _ca.hsv_histogram_from_image_mask
 _orig_dominant = _ca.dominant_hsv_color
-_last: list = [None]  # (image object, mask object, shared arrays), consumed by the next hit
+_last: list = [
+    None
+]  # (image object, mask object, shared arrays), consumed by the next hit
 
 
 def _shared(image_rgb, mask):
@@ -62,7 +65,9 @@ def _shared(image_rgb, mask):
     return out
 
 
-def hsv_histogram_from_image_mask(image_rgb, mask, bins=12, saturation_min=0.15, value_min=0.10):
+def hsv_histogram_from_image_mask(
+    image_rgb, mask, bins=12, saturation_min=0.15, value_min=0.10
+):
     sh = _shared(image_rgb, mask)
     if sh is None:
         return _orig_hist(image_rgb, mask, bins, saturation_min, value_min)
@@ -76,9 +81,9 @@ def hsv_histogram_from_image_mask(image_rgb, mask, bins=12, saturation_min=0.15,
     rc = np.where(nonzero, (maxc - r) / np.maximum(delta, 1e-8), 0.0)
     gc = np.where(nonzero, (maxc - g) / np.maximum(delta, 1e-8), 0.0)
     bc = np.where(nonzero, (maxc - b) / np.maximum(delta, 1e-8), 0.0)
-    h_red = (bc - gc)
-    h_grn = (2.0 + rc - bc)
-    h_blu = (4.0 + gc - rc)
+    h_red = bc - gc
+    h_grn = 2.0 + rc - bc
+    h_blu = 4.0 + gc - rc
     h = np.where(maxc == r, h_red, np.where(maxc == g, h_grn, h_blu))
     h = (h / 6.0) % 1.0
 

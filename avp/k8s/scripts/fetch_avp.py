@@ -48,7 +48,9 @@ def main() -> None:
     try:
         os.rename(src, dest)
     except OSError:
-        if current(dest) != commit:  # lost a race to another job that fetched another commit
+        if (
+            current(dest) != commit
+        ):  # lost a race to another job that fetched another commit
             raise
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"{repo}@{commit} -> {dest}")

@@ -28,19 +28,25 @@ def collect(run: Path) -> dict[int, dict]:
     res: dict[int, dict] = {}
     for sdir in sorted(run.glob("shard_*")):
         res.update(C.done_results(sdir))  # baseline: results.jsonl
-        for out in sorted(sdir.glob("part_*/output.json")):  # AVP port: its own output file
+        for out in sorted(
+            sdir.glob("part_*/output.json")
+        ):  # AVP port: its own output file
             try:
                 rows = json.load(open(out)).get("results", [])
             except (OSError, ValueError):
                 continue
             for r in rows:
-                if r.get("example_id") is not None and (not r.get("error") or r["example_id"] not in res):
+                if r.get("example_id") is not None and (
+                    not r.get("error") or r["example_id"] not in res
+                ):
                     res[r["example_id"]] = r
     return res
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("run", type=Path)
     ap.add_argument("--ann", required=True)
     a = ap.parse_args()
@@ -58,28 +64,66 @@ def main() -> None:
             else:
                 pred_out = pred
             sub.append({"example_id": q["example_id"], "predicted_answer": pred_out})
-            f.write(json.dumps({"example_id": q["example_id"], "query_type": q["query_type"], "pred": pred,
-                                "submitted": pred_out, **{k: r.get(k) for k in ("raw_output", "synthesizer_raw",
-                                "num_frames", "rounds_used", "frames_used_total", "error") if r.get(k) is not None}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "example_id": q["example_id"],
+                        "query_type": q["query_type"],
+                        "pred": pred,
+                        "submitted": pred_out,
+                        **{
+                            k: r.get(k)
+                            for k in (
+                                "raw_output",
+                                "synthesizer_raw",
+                                "num_frames",
+                                "rounds_used",
+                                "frames_used_total",
+                                "error",
+                            )
+                            if r.get(k) is not None
+                        },
+                    }
+                )
+                + "\n"
+            )
     json.dump(sub, open(a.run / "submission.json", "w"))
-    summ = {"questions": len(qs), "answered": sum(1 for q in qs if res.get(q["example_id"], {}).get("pred") in q["options"]),
-            "errors": errors, "fallback_A_by_type": dict(fallback), "fallback_A": sum(fallback.values()),
-            "pred_letter_distribution": dict(collections.Counter(s["predicted_answer"] for s in sub).most_common())}
+    summ = {
+        "questions": len(qs),
+        "answered": sum(
+            1 for q in qs if res.get(q["example_id"], {}).get("pred") in q["options"]
+        ),
+        "errors": errors,
+        "fallback_A_by_type": dict(fallback),
+        "fallback_A": sum(fallback.values()),
+        "pred_letter_distribution": dict(
+            collections.Counter(s["predicted_answer"] for s in sub).most_common()
+        ),
+    }
     rounds = [r["rounds_used"] for r in res.values() if r.get("rounds_used")]
     if rounds:
         summ["rounds"] = dict(sorted(collections.Counter(rounds).items()))
-        summ["mean_frames_used"] = round(statistics.mean(r.get("frames_used_total") or 0 for r in res.values()), 1)
+        summ["mean_frames_used"] = round(
+            statistics.mean(r.get("frames_used_total") or 0 for r in res.values()), 1
+        )
     frames = [r["num_frames"] for r in res.values() if r.get("num_frames")]
     if frames:
         summ["mean_frames"] = round(statistics.mean(frames), 1)
-        summ["mean_prompt_tokens"] = round(statistics.mean(r["prompt_tokens"] for r in res.values() if r.get("prompt_tokens")), 1)
+        summ["mean_prompt_tokens"] = round(
+            statistics.mean(
+                r["prompt_tokens"] for r in res.values() if r.get("prompt_tokens")
+            ),
+            1,
+        )
     score = a.run / "score.json"
     if score.exists():
         summ["score"] = json.load(open(score))
     json.dump(summ, open(a.run / "summary.json", "w"), indent=2)
     print("=" * 70)
-    print(f"egomem: {summ['answered']}/{len(qs)} questions with a parsable answer, {errors} errors, "
-          f"{summ['fallback_A']} submitted as 'A' (no answer)")
+    print(
+        f"egomem: {summ['answered']}/{len(qs)} questions with a parsable answer, {errors} errors, "
+        f"{summ['fallback_A']} submitted as 'A' (no answer)"
+    )
     print(json.dumps({k: v for k, v in summ.items() if k not in ("questions",)}))
     print(f"submission: {a.run / 'submission.json'}")
     print("=" * 70)

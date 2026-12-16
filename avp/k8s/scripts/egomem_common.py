@@ -18,7 +18,9 @@ from pathlib import Path
 import requests
 
 SERVER = os.environ.get("AVP_SERVER", "http://127.0.0.1:8000")
-QUERY_TIME_RE = re.compile(r"^\s*DAY(\d+)\s*,\s*(\d{1,2}):(\d{2}):(\d{2})\s*$", re.IGNORECASE)
+QUERY_TIME_RE = re.compile(
+    r"^\s*DAY(\d+)\s*,\s*(\d{1,2}):(\d{2}):(\d{2})\s*$", re.IGNORECASE
+)
 
 
 def log(*a):
@@ -29,7 +31,11 @@ def load_questions(path: str) -> list[dict]:
     """The public annotations, as a list (JSON list, or the HF .jsonl)."""
     with open(path) as f:
         text = f.read()
-    return json.loads(text) if text.lstrip().startswith("[") else [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+    return (
+        json.loads(text)
+        if text.lstrip().startswith("[")
+        else [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+    )
 
 
 def shard(qs: list[dict], shard_id: int, num_shards: int) -> list[dict]:
@@ -55,13 +61,19 @@ def parse_query_time(q: str) -> tuple[int, int]:
     m = QUERY_TIME_RE.match(q)
     if not m:
         raise ValueError(f"bad query_time {q!r}")
-    return int(m.group(1)), int(m.group(2)) * 1000000 + int(m.group(3)) * 10000 + int(m.group(4)) * 100
+    return int(m.group(1)), int(m.group(2)) * 1000000 + int(m.group(3)) * 10000 + int(
+        m.group(4)
+    ) * 100
 
 
 def frames_before(index: dict, identity: str, query_time: str) -> list[dict]:
     """Index entries of `identity` at or before the query time, in time order."""
     qd, qt = parse_query_time(query_time)
-    out = [e for e in index.get(identity, []) if (int(e["day"][3:]), int(e["time"])) <= (qd, qt)]
+    out = [
+        e
+        for e in index.get(identity, [])
+        if (int(e["day"][3:]), int(e["time"])) <= (qd, qt)
+    ]
     out.sort(key=lambda e: (int(e["day"][3:]), int(e["time"])))
     return out
 
@@ -71,18 +83,33 @@ def uniform(entries: list, k: int) -> list:
     n = len(entries)
     if n <= k:
         return list(entries)
-    return [entries[int(i * (n - 1) / (k - 1))] for i in range(k)] if k > 1 else [entries[0]]
+    return (
+        [entries[int(i * (n - 1) / (k - 1))] for i in range(k)]
+        if k > 1
+        else [entries[0]]
+    )
 
 
-def smart_resize(h: int, w: int, factor: int, min_pixels: int, max_pixels: int) -> tuple[int, int]:
+def smart_resize(
+    h: int, w: int, factor: int, min_pixels: int, max_pixels: int
+) -> tuple[int, int]:
     """qwen_vl_utils / transformers smart_resize: sides multiples of factor, pixels in range."""
-    hb, wb = max(factor, round(h / factor) * factor), max(factor, round(w / factor) * factor)
+    hb, wb = (
+        max(factor, round(h / factor) * factor),
+        max(factor, round(w / factor) * factor),
+    )
     if hb * wb > max_pixels:
         beta = math.sqrt(h * w / max_pixels)
-        hb, wb = math.floor(h / beta / factor) * factor, math.floor(w / beta / factor) * factor
+        hb, wb = (
+            math.floor(h / beta / factor) * factor,
+            math.floor(w / beta / factor) * factor,
+        )
     elif hb * wb < min_pixels:
         beta = math.sqrt(min_pixels / (h * w))
-        hb, wb = math.ceil(h * beta / factor) * factor, math.ceil(w * beta / factor) * factor
+        hb, wb = (
+            math.ceil(h * beta / factor) * factor,
+            math.ceil(w * beta / factor) * factor,
+        )
     return hb, wb
 
 
@@ -114,7 +141,11 @@ def parse_choice(raw: str, options: dict) -> str | None:
         return None
     if text in options:
         return text
-    for letter in re.findall(r"(?:option|answer|choice)\s*[:\-]?\s*\(?\s*([A-L])\s*\)?", text, flags=re.IGNORECASE):
+    for letter in re.findall(
+        r"(?:option|answer|choice)\s*[:\-]?\s*\(?\s*([A-L])\s*\)?",
+        text,
+        flags=re.IGNORECASE,
+    ):
         if letter.upper() in options:
             return letter.upper()
     for letter in re.findall(r"\b([A-L])\b", text, flags=re.IGNORECASE):
@@ -128,7 +159,9 @@ def parse_choice(raw: str, options: dict) -> str | None:
     return None
 
 
-def post(body: dict, retry_seconds: int = int(os.environ.get("AVP_RETRY_SECONDS", 1800))) -> dict:
+def post(
+    body: dict, retry_seconds: int = int(os.environ.get("AVP_RETRY_SECONDS", 1800))
+) -> dict:
     """POST /generate; retries while the server is starting or busy, raises on 4xx."""
     deadline, delay = time.time() + retry_seconds, 5
     while True:
@@ -137,7 +170,9 @@ def post(body: dict, retry_seconds: int = int(os.environ.get("AVP_RETRY_SECONDS"
             if r.status_code == 200:
                 return r.json()
             if 400 <= r.status_code < 500:
-                raise RuntimeError(f"400 INVALID_ARGUMENT (local Qwen3-VL server): {r.text[:500]}")
+                raise RuntimeError(
+                    f"400 INVALID_ARGUMENT (local Qwen3-VL server): {r.text[:500]}"
+                )
             err = f"{r.status_code}: {r.text[:300]}"
         except requests.RequestException as e:
             err = repr(e)
@@ -149,8 +184,15 @@ def post(body: dict, retry_seconds: int = int(os.environ.get("AVP_RETRY_SECONDS"
 
 def greedy(max_tokens: int) -> dict:
     """Greedy decoding (the reference scripts: greedy=true / Gemini temperature 0.0)."""
-    return {"max_tokens": max_tokens, "temperature": 0.0, "top_p": 1.0, "top_k": -1,
-            "presence_penalty": 0.0, "repetition_penalty": 1.0, "seed": 0}
+    return {
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": -1,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "seed": 0,
+    }
 
 
 def done_results(shard_dir: Path) -> dict[int, dict]:
@@ -165,7 +207,9 @@ def done_results(shard_dir: Path) -> dict[int, dict]:
                 r = json.loads(ln)
             except ValueError:
                 continue
-            if r.get("example_id") is not None and (not r.get("error") or r["example_id"] not in out):
+            if r.get("example_id") is not None and (
+                not r.get("error") or r["example_id"] not in out
+            ):
                 out[r["example_id"]] = r
     return out
 

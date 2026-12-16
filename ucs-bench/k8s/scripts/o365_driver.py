@@ -35,6 +35,7 @@ Everything else is wrapping, which leaves the evaluation logic alone:
     same weights and the same computation. YOLO-World and SAM2 are still built per video as
     upstream does (their predictors carry state between calls).
 """
+
 from __future__ import annotations
 
 import collections
@@ -56,7 +57,10 @@ CLIP_PATH = os.environ["CLIP_PATH"]
 src = SCRIPT.read_text(encoding="utf-8")
 EDITS = [
     ('os.environ["CUDA_VISIBLE_DEVICES"] = "2"', "pass"),
-    ('"/data/ywang/my_projects/VideoUnderstanding/Directme/ckpts/clip-vit-base-patch32"', repr(CLIP_PATH)),
+    (
+        '"/data/ywang/my_projects/VideoUnderstanding/Directme/ckpts/clip-vit-base-patch32"',
+        repr(CLIP_PATH),
+    ),
 ]
 for old, new in EDITS:
     n = src.count(old)
@@ -80,13 +84,19 @@ _color_checked = [0]  # detections checked against upstream in the current video
 def _check(name, fast, ref):
     key = (lambda x: [v.hex() for v in x]) if isinstance(fast, list) else (lambda x: x)
     if key(fast) != key(ref):
-        raise RuntimeError(f"fast_color.{name} differs from upstream: {fast!r} vs {ref!r}")
+        raise RuntimeError(
+            f"fast_color.{name} differs from upstream: {fast!r} vs {ref!r}"
+        )
 
 
 def _hist(image, mask, *a, **kw):
     out = fast_color.hsv_histogram_from_image_mask(image, mask, *a, **kw)
     if _color_checked[0] < COLOR_CHECKS:
-        _check("hsv_histogram_from_image_mask", out, _ca.hsv_histogram_from_image_mask(image, mask, *a, **kw))
+        _check(
+            "hsv_histogram_from_image_mask",
+            out,
+            _ca.hsv_histogram_from_image_mask(image, mask, *a, **kw),
+        )
     return out
 
 
@@ -205,12 +215,16 @@ def build_graph(args, video_uid):
         (work / "FAILED").write_text(f"{type(exc).__name__}: {exc}\n")
         raise
     graph, _ = out
-    peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+    peak = (
+        torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+    )
     n_frames = len(list((Path(args.frames_root) / video_uid).glob("*.jpg")))
     dt = time.time() - t0
-    log(f"built {video_uid}: {n_frames} frames in {dt:.0f}s ({n_frames / max(dt, 1e-9):.2f} fps), "
+    log(
+        f"built {video_uid}: {n_frames} frames in {dt:.0f}s ({n_frames / max(dt, 1e-9):.2f} fps), "
         f"nodes={len(graph.nodes)} edges={len(graph.edges)} peak_gpu={peak:.1f}GiB "
-        f"colour_checks={_color_checked[0]}")
+        f"colour_checks={_color_checked[0]}"
+    )
     (work / "profile.txt").write_text(SAMPLER.report() + "\n")
     (work / "FAILED").unlink(missing_ok=True)
     marker.touch()
@@ -234,7 +248,9 @@ else:
 
         first = _generator["dm"]
         # Fresh DirectMe per video as upstream does, sharing the already-loaded generator.
-        return DirectMe(config=type(first.config)(), graph=graph, generator=first.generator)
+        return DirectMe(
+            config=type(first.config)(), graph=graph, generator=first.generator
+        )
 
     mod.build_directme = build_directme
 

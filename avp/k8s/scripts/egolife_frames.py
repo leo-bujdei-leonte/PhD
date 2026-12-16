@@ -47,7 +47,7 @@ def clip_start_seconds(stem: str) -> tuple[int, float]:
     m = CLIP_RE.match(stem)
     if not m:
         raise ValueError(f"not an EgoLife clip name: {stem}")
-    hh, mm, ss, ff = (int(m.group(3)[i:i + 2]) for i in (0, 2, 4, 6))
+    hh, mm, ss, ff = (int(m.group(3)[i : i + 2]) for i in (0, 2, 4, 6))
     return int(m.group(1)), hh * 3600 + mm * 60 + ss + ff / 100
 
 
@@ -86,7 +86,9 @@ def extract_clip(root: str, clip: str) -> tuple[str, int]:
                     continue
                 k = int(t + 1e-6)
                 buf = io.BytesIO()
-                f.to_image(width=FRAME_SIZE, height=FRAME_SIZE).save(buf, format="JPEG", quality=JPEG_QUALITY)
+                f.to_image(width=FRAME_SIZE, height=FRAME_SIZE).save(
+                    buf, format="JPEG", quality=JPEG_QUALITY
+                )
                 p = out / f"{k:02d}.jpg"
                 tmp = out / f".{k:02d}.jpg.tmp"
                 tmp.write_bytes(buf.getvalue())
@@ -102,7 +104,9 @@ def extract_clip(root: str, clip: str) -> tuple[str, int]:
 
 
 def clips_of(root: Path, identity: str) -> list[Path]:
-    return sorted(p for p in (root / identity).glob("DAY*/*.mp4") if CLIP_RE.match(p.stem))
+    return sorted(
+        p for p in (root / identity).glob("DAY*/*.mp4") if CLIP_RE.match(p.stem)
+    )
 
 
 def cmd_extract(a) -> None:
@@ -112,16 +116,25 @@ def cmd_extract(a) -> None:
     idents = a.identity or list(IDENTITIES)
     while True:
         finished = (root / ".complete").exists()
-        clips = [c for i in idents for c in clips_of(root, i) if not (frame_dir(root, c) / "frames.json").exists()]
+        clips = [
+            c
+            for i in idents
+            for c in clips_of(root, i)
+            if not (frame_dir(root, c) / "frames.json").exists()
+        ]
         log(f"{len(clips)} clips to extract for {idents} with {a.procs} processes")
         t0, n, frames = time.time(), 0, 0
         with ProcessPoolExecutor(a.procs) as ex:
-            for f in as_completed([ex.submit(extract_clip, str(root), str(c)) for c in clips]):
+            for f in as_completed(
+                [ex.submit(extract_clip, str(root), str(c)) for c in clips]
+            ):
                 _, k = f.result()
                 n += 1
                 frames += max(k, 0)
                 if n % 500 == 0 or n == len(clips):
-                    log(f"{n}/{len(clips)} clips, {frames} frames, {n / (time.time() - t0):.1f} clips/s")
+                    log(
+                        f"{n}/{len(clips)} clips, {frames} frames, {n / (time.time() - t0):.1f} clips/s"
+                    )
         if not a.follow or (finished and not clips):
             break
         if not clips:
@@ -140,15 +153,24 @@ def cmd_index(a) -> None:
                 continue
             day, start = clip_start_seconds(clip.stem)
             for k, t in json.load(open(man)):
-                entries.append({"day": f"DAY{day}", "time": time_int(start + t),
-                                "path": str(frame_dir(root, clip) / f"{k:02d}.jpg")})
+                entries.append(
+                    {
+                        "day": f"DAY{day}",
+                        "time": time_int(start + t),
+                        "path": str(frame_dir(root, clip) / f"{k:02d}.jpg"),
+                    }
+                )
         entries.sort(key=lambda e: (int(e["day"][3:]), int(e["time"])))
         index[ident] = entries
         log(f"{ident}: {len(entries)} frames")
     if missing and not a.allow_missing:
-        sys.exit(f"{missing} clips not extracted yet (use --allow-missing for a partial index)")
+        sys.exit(
+            f"{missing} clips not extracted yet (use --allow-missing for a partial index)"
+        )
     if not a.allow_missing and not (root / ".complete").exists():
-        sys.exit(f"the download is not complete (no {root / '.complete'}); use --allow-missing for a partial index")
+        sys.exit(
+            f"the download is not complete (no {root / '.complete'}); use --allow-missing for a partial index"
+        )
     out = Path(a.out or root / "egolife_frames_index.json")
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(index))
@@ -157,13 +179,17 @@ def cmd_index(a) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("extract")
     e.add_argument("--root", default="/pvc/data/EgoLife")
     e.add_argument("--identity", action="append", choices=IDENTITIES)
     e.add_argument("--procs", type=int, default=os.cpu_count())
-    e.add_argument("--follow", action="store_true", help="wait for clips still downloading")
+    e.add_argument(
+        "--follow", action="store_true", help="wait for clips still downloading"
+    )
     i = sub.add_parser("index")
     i.add_argument("--root", default="/pvc/data/EgoLife")
     i.add_argument("--out")

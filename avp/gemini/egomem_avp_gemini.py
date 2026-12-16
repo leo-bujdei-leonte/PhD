@@ -53,7 +53,9 @@ SCRIPTS = PHD / "avp" / "k8s" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 RETRY_WINDOW = 1200  # s: give up on a call failing with 5xx / timeouts after this long
-QUOTA_WINDOW = 1800  # s: 429s for this long count as the daily quota even without "PerDay"
+QUOTA_WINDOW = (
+    1800  # s: 429s for this long count as the daily quota even without "PerDay"
+)
 REQUEST_TIMEOUT_MS = 600_000
 SETTINGS = ("model", "max_frames", "max_rounds", "total_frame_budget", "frame_size")
 
@@ -81,7 +83,8 @@ def api_log(rec: dict) -> None:
 def retry_delay(text: str) -> float | None:
     """The delay a 429 asks for: RetryInfo 'retryDelay': '41s', or the message's 'Please retry in 9.7s'."""
     m = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s", text) or re.search(
-        r"retry in (\d+(?:\.\d+)?)\s*s", text, re.IGNORECASE)
+        r"retry in (\d+(?:\.\d+)?)\s*s", text, re.IGNORECASE
+    )
     return float(m.group(1)) if m else None
 
 
@@ -114,7 +117,11 @@ def call_with_retry(orig, self, model, contents, config, **kw):
     """Models.generate_content with retries (docstring at the top)."""
     from google.genai import errors
 
-    images = sum(1 for p in contents if getattr(p, "inline_data", None) is not None) if isinstance(contents, list) else 0
+    images = (
+        sum(1 for p in contents if getattr(p, "inline_data", None) is not None)
+        if isinstance(contents, list)
+        else 0
+    )
     start, delay, first_429, attempt = time.time(), 5.0, None, 0
     while True:
         if STOP.is_set():
@@ -126,8 +133,17 @@ def call_with_retry(orig, self, model, contents, config, **kw):
         except Exception as e:
             code = getattr(e, "code", None) if isinstance(e, errors.APIError) else None
             text = str(e)
-            api_log({"t": round(t0, 1), "model": model, "images": images, "attempt": attempt,
-                     "latency_s": round(time.time() - t0, 2), "status": code, "error": text[:4000]})
+            api_log(
+                {
+                    "t": round(t0, 1),
+                    "model": model,
+                    "images": images,
+                    "attempt": attempt,
+                    "latency_s": round(time.time() - t0, 2),
+                    "status": code,
+                    "error": text[:4000],
+                }
+            )
             now = time.time()
             if code == 429:
                 first_429 = first_429 or now
@@ -142,17 +158,27 @@ def call_with_retry(orig, self, model, contents, config, **kw):
             else:
                 raise  # other 4xx, or still failing after RETRY_WINDOW: the question fails
             if attempt in (3, 10) or attempt % 25 == 0:
-                log(f"call retrying ({attempt} attempts, {now - start:.0f} s so far): {text[:160]}")
+                log(
+                    f"call retrying ({attempt} attempts, {now - start:.0f} s so far): {text[:160]}"
+                )
             STOP.wait(min(wait, 300) + random.uniform(0, 2))
             delay = min(delay * 2, 120)
             continue
         u = resp.usage_metadata
-        api_log({"t": round(t0, 1), "model": model, "images": images, "attempt": attempt,
-                 "latency_s": round(time.time() - t0, 2), "status": 200,
-                 "prompt_tokens": getattr(u, "prompt_token_count", None),
-                 "output_tokens": getattr(u, "candidates_token_count", None),
-                 "thought_tokens": getattr(u, "thoughts_token_count", None),
-                 "model_version": getattr(resp, "model_version", None)})
+        api_log(
+            {
+                "t": round(t0, 1),
+                "model": model,
+                "images": images,
+                "attempt": attempt,
+                "latency_s": round(time.time() - t0, 2),
+                "status": 200,
+                "prompt_tokens": getattr(u, "prompt_token_count", None),
+                "output_tokens": getattr(u, "candidates_token_count", None),
+                "thought_tokens": getattr(u, "thoughts_token_count", None),
+                "model_version": getattr(resp, "model_version", None),
+            }
+        )
         return resp
 
 
@@ -191,7 +217,10 @@ def patch(repo: Path, index: dict):
     models.Models.generate_content = generate_content
 
     def client(api_key, http_options):
-        return genai.Client(api_key=api_key, http_options={**http_options, "timeout": REQUEST_TIMEOUT_MS})
+        return genai.Client(
+            api_key=api_key,
+            http_options={**http_options, "timeout": REQUEST_TIMEOUT_MS},
+        )
 
     orig_run = agent_loop.AgenticEvaluator.run
 
@@ -202,20 +231,26 @@ def patch(repo: Path, index: dict):
         except Exception as e:
             with LOCK:
                 STATE["failed"] += 1
-            log(f"q{example.get('example_id')} failed (rerun next session): {str(e)[:300]}")
+            log(
+                f"q{example.get('example_id')} failed (rerun next session): {str(e)[:300]}"
+            )
             raise
         with LOCK:
             STATE["finished"] += 1
             n = STATE["done_before"] + STATE["finished"]
-        log(f"[{n}/{STATE['total']}] q{example.get('example_id')} {example.get('query_type')}: "
+        log(
+            f"[{n}/{STATE['total']}] q{example.get('example_id')} {example.get('query_type')}: "
             f"pred={out.get('pred') or '?'} rounds={out.get('rounds_used')} frames={out.get('frames_used_total')} "
-            f"{time.time() - t0:.0f} s")
+            f"{time.time() - t0:.0f} s"
+        )
         return out
 
     agent_loop.AgenticEvaluator.run = run
     E.genai = SimpleNamespace(Client=client)
     E.tqdm = QuietTqdm
-    E.print = lambda *a, **k: None  # its end-of-shard accuracy (always 0: the public file has no answers)
+    E.print = lambda *a, **k: (
+        None
+    )  # its end-of-shard accuracy (always 0: the public file has no answers)
     E.load_frames_index = lambda path: index  # one copy for all workers
     return E
 
@@ -258,14 +293,24 @@ class Tee:
 def main() -> None:
     if not sys.flags.utf8_mode:  # see the docstring
         sys.exit(subprocess.run([sys.executable, "-X", "utf8", *sys.argv]).returncode)
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--model", default="gemini-3.5-flash-lite")
-    ap.add_argument("--run", type=Path, help="run directory (default ../results/egomem/avp-<model>)")
+    ap.add_argument(
+        "--run", type=Path, help="run directory (default ../results/egomem/avp-<model>)"
+    )
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0, help="only the first N questions")
     ap.add_argument("--repo", type=Path, default=GIT / "EgoMemReason")
-    ap.add_argument("--ann", type=Path, default=GIT / "EgoMemReason" / "data" / "annotations_public.jsonl")
-    ap.add_argument("--index", type=Path, default=GIT / "EgoLife" / "egolife_frames_index.json")
+    ap.add_argument(
+        "--ann",
+        type=Path,
+        default=GIT / "EgoMemReason" / "data" / "annotations_public.jsonl",
+    )
+    ap.add_argument(
+        "--index", type=Path, default=GIT / "EgoLife" / "egolife_frames_index.json"
+    )
     ap.add_argument("--max-frames", type=int, default=512)
     ap.add_argument("--max-rounds", type=int, default=3)
     ap.add_argument("--total-frame-budget", type=int, default=1024)
@@ -274,7 +319,11 @@ def main() -> None:
 
     run = a.run or PHD / "avp" / "results" / "egomem" / f"avp-{a.model}"
     (run / "logs").mkdir(parents=True, exist_ok=True)
-    logf = open(run / "logs" / f"{datetime.datetime.now():%Y%m%dT%H%M%S}.log", "a", encoding="utf-8")
+    logf = open(
+        run / "logs" / f"{datetime.datetime.now():%Y%m%dT%H%M%S}.log",
+        "a",
+        encoding="utf-8",
+    )
     sys.stdout = Tee(sys.__stdout__, logf)
     sys.stderr = Tee(sys.__stderr__, logf)
     STATE["api_log"] = run / "api_calls.jsonl"
@@ -286,8 +335,17 @@ def main() -> None:
         if {k: old.get(k) for k in SETTINGS} != settings:
             sys.exit(f"{run} was run with {old}, not {settings}: use another --run")
     else:
-        json.dump({**settings, "repo_commit": "2ea98f7", "started": datetime.datetime.now().isoformat(timespec="seconds"),
-                   "index": str(a.index), "questions": str(a.ann)}, open(cfg, "w", encoding="utf-8"), indent=2)
+        json.dump(
+            {
+                **settings,
+                "repo_commit": "2ea98f7",
+                "started": datetime.datetime.now().isoformat(timespec="seconds"),
+                "index": str(a.index),
+                "questions": str(a.ann),
+            },
+            open(cfg, "w", encoding="utf-8"),
+            indent=2,
+        )
 
     import egomem_common as C
 
@@ -297,23 +355,41 @@ def main() -> None:
     done = done_ids(run)
     todo = [q for q in qs if q["example_id"] not in done]
     STATE["done_before"], STATE["total"] = len(qs) - len(todo), len(qs)
-    log(f"{a.model} on {run}: {len(qs) - len(todo)}/{len(qs)} done, {len(todo)} to run with {a.workers} workers")
+    log(
+        f"{a.model} on {run}: {len(qs) - len(todo)}/{len(qs)} done, {len(todo)} to run with {a.workers} workers"
+    )
 
     if todo:
         t0 = time.time()
         index = json.load(open(a.index, encoding="utf-8"))
-        log(f"frames index: {sum(map(len, index.values()))} frames, loaded in {time.time() - t0:.0f} s")
+        log(
+            f"frames index: {sum(map(len, index.values()))} frames, loaded in {time.time() - t0:.0f} s"
+        )
         E = patch(a.repo, index)
         key = api_key()
 
         def worker(part: Path) -> None:
             try:
                 E.evaluate(
-                    dataset_path=str(part / "dataset.json"), frames_index_path=str(a.index),
-                    output_path=str(part / "output.json"), model=a.model, planner_model=None, observer_model=None,
-                    reflector_model=None, synthesizer_model=None, api_key=key, max_frames=a.max_frames,
-                    frame_size=a.frame_size, max_rounds=a.max_rounds, total_frame_budget=a.total_frame_budget,
-                    limit=None, num_jobs=1, job_id=0, save_every=1, sleep_sec=0.0, save_frame_paths=True,
+                    dataset_path=str(part / "dataset.json"),
+                    frames_index_path=str(a.index),
+                    output_path=str(part / "output.json"),
+                    model=a.model,
+                    planner_model=None,
+                    observer_model=None,
+                    reflector_model=None,
+                    synthesizer_model=None,
+                    api_key=key,
+                    max_frames=a.max_frames,
+                    frame_size=a.frame_size,
+                    max_rounds=a.max_rounds,
+                    total_frame_budget=a.total_frame_budget,
+                    limit=None,
+                    num_jobs=1,
+                    job_id=0,
+                    save_every=1,
+                    sleep_sec=0.0,
+                    save_frame_paths=True,
                     default_query_type=None,
                 )
             except DailyQuotaExhausted:
@@ -341,13 +417,31 @@ def main() -> None:
             for t in threads:
                 t.join(timeout=60)
 
-    subprocess.run([sys.executable, "-X", "utf8", str(SCRIPTS / "merge_egomem.py"), str(run), "--ann", str(a.ann)])
+    subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(SCRIPTS / "merge_egomem.py"),
+            str(run),
+            "--ann",
+            str(a.ann),
+        ]
+    )
     left = len(qs) - len(done_ids(run) & {q["example_id"] for q in qs})
     if not left:
-        log(f"all {len(qs)} questions answered: score {run / 'submission.json'} with {SCRIPTS / 'score_egomem.py'}")
+        log(
+            f"all {len(qs)} questions answered: score {run / 'submission.json'} with {SCRIPTS / 'score_egomem.py'}"
+        )
         sys.exit(0)
-    why = ("interrupted" if STATE.get("interrupted") else "daily quota reached") if STOP.is_set() else "some questions failed"
-    log(f"{why}: {len(qs) - left}/{len(qs)} done, {left} left; run this again to resume")
+    why = (
+        ("interrupted" if STATE.get("interrupted") else "daily quota reached")
+        if STOP.is_set()
+        else "some questions failed"
+    )
+    log(
+        f"{why}: {len(qs) - left}/{len(qs)} done, {left} left; run this again to resume"
+    )
     sys.exit(3 if STOP.is_set() else 1)
 
 

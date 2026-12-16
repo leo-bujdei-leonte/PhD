@@ -39,7 +39,9 @@ def main() -> None:
     for ident in IDENTITIES:
         entries = []
         for day_dir in sorted((root / ident).glob("DAY*")):
-            for clip in sorted(p for p in day_dir.iterdir() if p.is_dir() and CLIP_RE.match(p.name)):
+            for clip in sorted(
+                p for p in day_dir.iterdir() if p.is_dir() and CLIP_RE.match(p.name)
+            ):
                 man = clip / "frames.json"
                 if not man.exists():
                     no_manifest += 1
@@ -47,14 +49,22 @@ def main() -> None:
                 day, start = clip_start_seconds(clip.name)
                 for k, t in json.loads(man.read_text()):
                     p = clip / f"{k:02d}.jpg"
-                    entries.append({"day": f"DAY{day}", "time": time_int(start + t), "path": str(p)})
+                    entries.append(
+                        {
+                            "day": f"DAY{day}",
+                            "time": time_int(start + t),
+                            "path": str(p),
+                        }
+                    )
         entries.sort(key=lambda e: (int(e["day"][3:]), int(e["time"])))
         index[ident] = entries
         print(f"{ident}: {len(entries)} frames", flush=True)
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(index))
     os.replace(tmp, out)
-    print(f"wrote {out}: {sum(map(len, index.values()))} frames; {no_manifest} clip dirs without frames.json")
+    print(
+        f"wrote {out}: {sum(map(len, index.values()))} frames; {no_manifest} clip dirs without frames.json"
+    )
 
 
 if __name__ == "__main__":

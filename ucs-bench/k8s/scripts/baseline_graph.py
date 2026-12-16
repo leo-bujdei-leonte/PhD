@@ -26,6 +26,7 @@ What comes from where:
     removed. The keyframe count is checked against the count that run recorded.
 Results are appended per question, so a stopped pod resumes where it left off.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -65,8 +66,10 @@ def memory_prompt(qa, prior_text: str, n_frames: int, n_kf: int | None) -> str:
     options_text = "\n".join([f"{k}. {v}" for k, v in qa.options.items()])
     kf_intro = kf_count = ""
     if n_kf is not None:
-        kf_intro = ("After them you will see keyframes retrieved from the video by DirectMe for the "
-                    "objects in the spatial memory, ordered by relevance to the question, not by time.\n")
+        kf_intro = (
+            "After them you will see keyframes retrieved from the video by DirectMe for the "
+            "objects in the spatial memory, ordered by relevance to the question, not by time.\n"
+        )
         kf_count = f", followed by {n_kf} retrieved keyframes"
     return (
         "You are an egocentric video QA assistant.\n"
@@ -148,8 +151,11 @@ def run(args) -> None:
 
     transformers.AutoModelForVision2Seq = transformers.AutoModelForImageTextToText
     bq = load_module("eval_qwen_vl", REPO / "directme/eval/baselines/eval_qwen_vl.py")
-    um = load_module("eval_ucsbench", REPO / "directme/eval/eval_ucsbench.py",
-                     [('os.environ["CUDA_VISIBLE_DEVICES"] = "2"', "pass")])
+    um = load_module(
+        "eval_ucsbench",
+        REPO / "directme/eval/eval_ucsbench.py",
+        [('os.environ["CUDA_VISIBLE_DEVICES"] = "2"', "pass")],
+    )
     variants = args.variants.split(",")
     assert set(variants) <= set(VARIANTS), variants
 
@@ -169,22 +175,43 @@ def run(args) -> None:
     bq.set_seed()
     log(f"loading {args.model_path}")
     model = bq.AutoModelForVision2Seq.from_pretrained(
-        args.model_path, torch_dtype=torch.bfloat16, device_map="auto").eval()
+        args.model_path, torch_dtype=torch.bfloat16, device_map="auto"
+    ).eval()
     processor = bq.AutoProcessor.from_pretrained(args.model_path)
     clip_device = "cuda" if torch.cuda.is_available() else "cpu"
-    clip_model, clip_processor = um.load_clip(os.environ["CLIP_PATH"], device=clip_device)
+    clip_model, clip_processor = um.load_clip(
+        os.environ["CLIP_PATH"], device=clip_device
+    )
 
     def generate(images, text):
-        messages = [{"role": "user", "content": [*[{"type": "image", "image": im} for im in images],
-                                                 {"type": "text", "text": text}]}]
-        chat_text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    *[{"type": "image", "image": im} for im in images],
+                    {"type": "text", "text": text},
+                ],
+            }
+        ]
+        chat_text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
         image_inputs, video_inputs = bq.process_vision_info(messages)
-        inputs = processor(text=[chat_text], images=image_inputs, videos=video_inputs,
-                           return_tensors="pt", padding=True).to(model.device)
+        inputs = processor(
+            text=[chat_text],
+            images=image_inputs,
+            videos=video_inputs,
+            return_tensors="pt",
+            padding=True,
+        ).to(model.device)
         with torch.no_grad():
-            ids = model.generate(**inputs, max_new_tokens=32, do_sample=False, top_p=1.0, temperature=0.0)
-        trimmed = [o[len(i):] for i, o in zip(inputs["input_ids"], ids)]
-        resp = processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+            ids = model.generate(
+                **inputs, max_new_tokens=32, do_sample=False, top_p=1.0, temperature=0.0
+            )
+        trimmed = [o[len(i) :] for i, o in zip(inputs["input_ids"], ids)]
+        resp = processor.batch_decode(
+            trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )[0]
         return resp, int(inputs["input_ids"].shape[1])
 
     video2qas = bq.load_qa_items_from_dir(args.qa_dir)
@@ -197,9 +224,16 @@ def run(args) -> None:
             continue
         frame_dir = bq.find_frame_dir(args.frames_dir, uid)
         frame_paths = bq.build_frame_paths_from_sec_map(
-            bq.load_sec2path_from_index_jsonl_in_dir(frame_dir=frame_dir, index_name="index.jsonl", strict_exists=True))
-        qid2indices, all_indices = bq.compute_sample_indices_for_video(qas, 1.0, len(frame_paths), args.num_samples)
-        cache = bq.build_frame_cache_pil_from_indexed_paths(frame_paths, all_indices, max_image_size=512)
+            bq.load_sec2path_from_index_jsonl_in_dir(
+                frame_dir=frame_dir, index_name="index.jsonl", strict_exists=True
+            )
+        )
+        qid2indices, all_indices = bq.compute_sample_indices_for_video(
+            qas, 1.0, len(frame_paths), args.num_samples
+        )
+        cache = bq.build_frame_cache_pil_from_indexed_paths(
+            frame_paths, all_indices, max_image_size=512
+        )
         for qa in qas:
             key = (um.strip_mcq_uid(uid), qa.qid)
             if key in done:
@@ -210,51 +244,94 @@ def run(args) -> None:
             assert rec["question"] == qa.question, key
             indices = qid2indices.get(qa.qid, [])
             frames = [cache[i] for i in indices if i in cache]
-            row = {"video_uid": key[0], "qid": qa.qid, "qtype": qa.qtype, "category": qa.category,
-                   "subcategory": qa.subcategory, "gt_label": qa.answer_label,
-                   "question_timestamp": qa.question_timestamp, "n_frames": len(frames),
-                   "n_items": len(rec["spatial_items"]), "variants": {}}
+            row = {
+                "video_uid": key[0],
+                "qid": qa.qid,
+                "qtype": qa.qtype,
+                "category": qa.category,
+                "subcategory": qa.subcategory,
+                "gt_label": qa.answer_label,
+                "question_timestamp": qa.question_timestamp,
+                "n_frames": len(frames),
+                "n_items": len(rec["spatial_items"]),
+                "variants": {},
+            }
             if not frames:  # upstream skips these (not counted); none expected
                 row["skipped"] = "no frames"
-                fh.write(json.dumps(row) + "\n"); fh.flush()
+                fh.write(json.dumps(row) + "\n")
+                fh.flush()
                 continue
             items = rec["spatial_items"]
             prior = um.build_directme_prior_text(items, max_items=32)
             kf_imgs = []
             if "text_kf" in variants:
                 paths = keyframe_paths(items)
-                clip_query = qa.question + "\n" + "\n".join(f"{k}. {v}" for k, v in sorted(qa.options.items()))
-                kf_imgs = um.clip_rerank_keyframes(question=clip_query, keyframe_paths=paths,
-                                                   clip_model=clip_model, clip_processor=clip_processor,
-                                                   top_k=32, device=clip_device)
-                kf_imgs = [bq.resize_image_if_needed(im, max_size=512) for im in kf_imgs]
-                row.update(n_kf=len(kf_imgs), n_kf_directme=rec.get("num_keyframes"),
-                           n_kf_candidates=len(paths),
-                           n_kf_candidates_future=sum(frame_sec(p) > qa.question_timestamp for p in paths))
+                clip_query = (
+                    qa.question
+                    + "\n"
+                    + "\n".join(f"{k}. {v}" for k, v in sorted(qa.options.items()))
+                )
+                kf_imgs = um.clip_rerank_keyframes(
+                    question=clip_query,
+                    keyframe_paths=paths,
+                    clip_model=clip_model,
+                    clip_processor=clip_processor,
+                    top_k=32,
+                    device=clip_device,
+                )
+                kf_imgs = [
+                    bq.resize_image_if_needed(im, max_size=512) for im in kf_imgs
+                ]
+                row.update(
+                    n_kf=len(kf_imgs),
+                    n_kf_directme=rec.get("num_keyframes"),
+                    n_kf_candidates=len(paths),
+                    n_kf_candidates_future=sum(
+                        frame_sec(p) > qa.question_timestamp for p in paths
+                    ),
+                )
             for v in variants:
                 if v == "frames":
                     images, text = frames, baseline_prompt(qa, len(frames))
                 elif v == "text":
                     images, text = frames, memory_prompt(qa, prior, len(frames), None)
                 else:
-                    images, text = frames + kf_imgs, memory_prompt(qa, prior, len(frames), len(kf_imgs))
+                    images, text = (
+                        frames + kf_imgs,
+                        memory_prompt(qa, prior, len(frames), len(kf_imgs)),
+                    )
                 try:
                     resp, n_tok = generate(images, text)
                     pred = bq.parse_option_from_answer(resp)
-                    row["variants"][v] = {"pred": pred, "ok": pred == qa.answer_label, "raw": resp,
-                                          "n_images": len(images), "n_tokens": n_tok}
+                    row["variants"][v] = {
+                        "pred": pred,
+                        "ok": pred == qa.answer_label,
+                        "raw": resp,
+                        "n_images": len(images),
+                        "n_tokens": n_tok,
+                    }
                 except Exception as exc:  # counted incorrect, as upstream
                     import traceback
+
                     traceback.print_exc()
-                    row["variants"][v] = {"pred": "", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    row["variants"][v] = {
+                        "pred": "",
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
                 torch.cuda.empty_cache()
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n"); fh.flush()
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.flush()
             n_new += 1
             if n_new % 25 == 0:
                 rate = (time.time() - t_start) / n_new
                 log(f"{len(done) + n_new}/{n_total} done, {rate:.1f} s/question")
-            print(f"[Q] {key[1]} @ {qa.question_timestamp:.0f}s gt={qa.answer_label} " + " ".join(
-                f"{v}={row['variants'][v]['pred']}" for v in variants) + f" kf={row.get('n_kf', '-')}", flush=True)
+            print(
+                f"[Q] {key[1]} @ {qa.question_timestamp:.0f}s gt={qa.answer_label} "
+                + " ".join(f"{v}={row['variants'][v]['pred']}" for v in variants)
+                + f" kf={row.get('n_kf', '-')}",
+                flush=True,
+            )
     fh.close()
     log(f"finished: {n_new} new questions in {time.time() - t_start:.0f}s")
 
@@ -264,24 +341,51 @@ def merge(out_path: str, shard_paths: list[str]) -> None:
     keys = [(r["video_uid"], r["qid"]) for r in rows]
     assert len(keys) == len(set(keys)), "duplicate questions across shards"
     variants = sorted({v for r in rows for v in r["variants"]}, key=VARIANTS.index)
-    res = {"questions": len(rows), "skipped": sum("skipped" in r for r in rows), "variants": {}}
+    res = {
+        "questions": len(rows),
+        "skipped": sum("skipped" in r for r in rows),
+        "variants": {},
+    }
     for v in variants:
-        stats = {k: defaultdict(lambda: [0, 0]) for k in ("by_qtype", "by_category", "by_subcategory")}
+        stats = {
+            k: defaultdict(lambda: [0, 0])
+            for k in ("by_qtype", "by_category", "by_subcategory")
+        }
         c = t = errors = 0
         for r in rows:
             if v not in r["variants"]:
                 continue
             ok = bool(r["variants"][v]["ok"])
             errors += "error" in r["variants"][v]
-            c += ok; t += 1
-            for k, field in (("by_qtype", "qtype"), ("by_category", "category"), ("by_subcategory", "subcategory")):
-                stats[k][r[field]][0] += ok; stats[k][r[field]][1] += 1
-        res["variants"][v] = {"overall": {"correct": c, "total": t, "acc": c / t if t else 0.0, "errors": errors},
-                              **{k: {kk: {"correct": a, "total": b, "acc": a / b} for kk, (a, b) in sorted(s.items())}
-                                 for k, s in stats.items()}}
+            c += ok
+            t += 1
+            for k, field in (
+                ("by_qtype", "qtype"),
+                ("by_category", "category"),
+                ("by_subcategory", "subcategory"),
+            ):
+                stats[k][r[field]][0] += ok
+                stats[k][r[field]][1] += 1
+        res["variants"][v] = {
+            "overall": {
+                "correct": c,
+                "total": t,
+                "acc": c / t if t else 0.0,
+                "errors": errors,
+            },
+            **{
+                k: {
+                    kk: {"correct": a, "total": b, "acc": a / b}
+                    for kk, (a, b) in sorted(s.items())
+                }
+                for k, s in stats.items()
+            },
+        }
         print(f"[merge] {v:<8} {c}/{t} = {100 * c / max(t, 1):.2f}% (errors {errors})")
         for kk, d in res["variants"][v]["by_category"].items():
-            print(f"[merge]     {kk:<45} {d['correct']}/{d['total']} = {100 * d['acc']:.1f}%")
+            print(
+                f"[merge]     {kk:<45} {d['correct']}/{d['total']} = {100 * d['acc']:.1f}%"
+            )
     res["details"] = rows
     json.dump(res, open(out_path, "w"), indent=1, ensure_ascii=False)
     print(f"[merge] -> {out_path}")

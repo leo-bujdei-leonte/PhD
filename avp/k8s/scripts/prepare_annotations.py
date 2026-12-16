@@ -30,21 +30,28 @@ VIDEO_EXT = (".mp4", ".mkv", ".webm", ".avi", ".mov")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--bench", required=True, choices=sorted(BENCHES))
     ap.add_argument("--anno-dir", required=True, type=Path)
     ap.add_argument("--data", default="/pvc/data", type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--allow-missing", action="store_true")
-    ap.add_argument("--partial", action="store_true",
-                    help="use whatever videos are there while the download still runs (smoke tests); implies --allow-missing")
+    ap.add_argument(
+        "--partial",
+        action="store_true",
+        help="use whatever videos are there while the download still runs (smoke tests); implies --allow-missing",
+    )
     a = ap.parse_args()
     a.allow_missing |= a.partial
 
     template, dirname = BENCHES[a.bench]
     root = a.data / dirname
     if not a.partial and not (root / ".complete").exists():
-        sys.exit(f"{root}/.complete not found: run prepare-data.yaml for {a.bench} first")
+        sys.exit(
+            f"{root}/.complete not found: run prepare-data.yaml for {a.bench} first"
+        )
     index: dict[str, str] = {}
     for dirpath, dirnames, files in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != "temp_clips"]
@@ -61,8 +68,10 @@ def main() -> None:
             missing.add(name)
             continue
         out.append({**s, "path": path})
-    print(f"{a.bench}: {len(samples)} samples over {len(set(index[os.path.basename(s['path'])] for s in out))} videos; "
-          f"{len(missing)} videos missing ({len(samples) - len(out)} samples)")
+    print(
+        f"{a.bench}: {len(samples)} samples over {len(set(index[os.path.basename(s['path'])] for s in out))} videos; "
+        f"{len(missing)} videos missing ({len(samples) - len(out)} samples)"
+    )
     if missing:
         print("missing:", sorted(missing)[:20])
         if not a.allow_missing:
