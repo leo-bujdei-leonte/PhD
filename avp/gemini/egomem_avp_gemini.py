@@ -45,6 +45,7 @@ import time
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 HERE = Path(__file__).resolve().parent  # PhD/avp/gemini
 PHD = HERE.parents[1]
@@ -61,7 +62,13 @@ SETTINGS = ("model", "max_frames", "max_rounds", "total_frame_budget", "frame_si
 
 STOP = threading.Event()
 LOCK = threading.Lock()
-STATE = {"api_log": None, "finished": 0, "failed": 0, "done_before": 0, "total": 0}
+STATE: dict[str, Any] = {
+    "api_log": None,
+    "finished": 0,
+    "failed": 0,
+    "done_before": 0,
+    "total": 0,
+}
 
 
 class DailyQuotaExhausted(BaseException):

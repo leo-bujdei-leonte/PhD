@@ -36,9 +36,10 @@ import tarfile
 import time
 import zipfile
 from pathlib import Path
+from typing import BinaryIO
 
 import requests
-from huggingface_hub import HfApi, get_hf_file_metadata, hf_hub_url
+from huggingface_hub import HfApi, RepoFile, get_hf_file_metadata, hf_hub_url
 from huggingface_hub.utils import build_hf_headers
 
 VIDEO_EXT = (".mp4", ".mkv", ".webm", ".avi", ".mov")
@@ -70,7 +71,8 @@ class FlushingWriter:
     def flush_drop(self) -> None:
         self.f.flush()
         os.fsync(self.f.fileno())
-        os.posix_fadvise(self.f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        if sys.platform == "linux":  # not on Windows or macOS
+            os.posix_fadvise(self.f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         self.pending = 0
 
     def __enter__(self):
@@ -185,13 +187,14 @@ class PartStream(io.RawIOBase):
 
     def __init__(self, repo: str, parts: list[str], dl: Path):
         self.repo, self.parts, self.dl = repo, list(parts), dl
-        self.cur, self.cur_path = None, None
+        self.cur: BinaryIO | None = None
+        self.cur_path: Path | None = None
 
     def readable(self):
         return True
 
     def _next(self) -> bool:
-        if self.cur:
+        if self.cur and self.cur_path:
             self.cur.close()
             self.cur_path.unlink()
             self.cur = None
@@ -205,6 +208,7 @@ class PartStream(io.RawIOBase):
         while True:
             if self.cur is None and not self._next():
                 return 0
+            assert self.cur is not None  # _next() opened the next part
             n = self.cur.readinto(b)
             if n:
                 return n
@@ -213,7 +217,7 @@ class PartStream(io.RawIOBase):
 
     def close(self):
         # tarfile stops at the end-of-archive blocks, before EOF of the last part.
-        if self.cur:
+        if self.cur and self.cur_path:
             self.cur.close()
             self.cur_path.unlink()
             self.cur = None
@@ -349,7 +353,7 @@ def egolife(data: Path, dl: Path, anno_dir: Path, threads: int = 16) -> None:
             for f in api.list_repo_tree(
                 repo, path_in_repo=ident, repo_type="dataset", recursive=True
             )
-            if getattr(f, "size", None) and f.path.lower().endswith(".mp4")
+            if isinstance(f, RepoFile) and f.size and f.path.lower().endswith(".mp4")
         ]
     todo = [(p, s) for p, s in files if not have(out / p, s)]
     log(
@@ -410,4 +414,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

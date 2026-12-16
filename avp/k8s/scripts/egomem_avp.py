@@ -49,7 +49,7 @@ MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", 163840))
 PROMPT_RESERVE = (
     4000  # the observer prompt without its per-frame timestamp lines (~2.5K measured)
 )
-USAGE = {"path": None}
+USAGE: dict[str, str | None] = {"path": None}
 
 
 def frames_that_fit(frame_size: int) -> int:

@@ -47,6 +47,7 @@ import threading
 import time
 import types
 from pathlib import Path
+from typing import Any
 
 PHASE = sys.argv.pop(1)
 assert PHASE in ("build", "eval"), PHASE
@@ -126,7 +127,7 @@ def _cached_from_pretrained(*a, **kw):
 
 _da3api.DepthAnything3.from_pretrained = staticmethod(_cached_from_pretrained)
 
-mod = types.ModuleType("eval_ucsbench")
+mod: Any = types.ModuleType("eval_ucsbench")  # Any: we set its functions below
 mod.__file__ = str(SCRIPT)
 sys.modules["eval_ucsbench"] = mod
 exec(compile(src, str(SCRIPT), "exec"), mod.__dict__)
@@ -145,7 +146,9 @@ class StackSampler(threading.Thread):
     def __init__(self, interval: float = 0.05):
         super().__init__(daemon=True)
         self.interval = interval
-        self.main_id = threading.main_thread().ident
+        main_id = threading.main_thread().ident
+        assert main_id is not None  # None only for a thread not yet started
+        self.main_id = main_id
         self.reset()
 
     def reset(self) -> None:
@@ -237,7 +240,7 @@ if PHASE == "build":
     mod.build_directme = lambda **kw: None
     mod.run_batch = lambda dm, items, **kw: []
 else:
-    _generator = {}
+    _generator: dict[str, Any] = {}
     _orig_build_directme = mod.build_directme
 
     def build_directme(*, graph=None, **kw):

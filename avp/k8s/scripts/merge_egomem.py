@@ -52,17 +52,19 @@ def main() -> None:
     a = ap.parse_args()
     qs = C.load_questions(a.ann)
     res = collect(a.run)
-    sub, fallback, errors = [], collections.Counter(), 0
+    sub = []
+    fallback: collections.Counter[str] = collections.Counter()
+    errors = 0
     with open(a.run / "predictions.jsonl", "w") as f:
         for q in qs:
             r = res.get(q["example_id"], {})
             pred = r.get("pred")
             errors += bool(r.get("error"))
-            if pred not in q["options"]:
+            if pred in q["options"]:
+                pred_out = pred
+            else:
                 fallback[q["query_type"]] += 1
                 pred_out = "A"
-            else:
-                pred_out = pred
             sub.append({"example_id": q["example_id"], "predicted_answer": pred_out})
             f.write(
                 json.dumps(

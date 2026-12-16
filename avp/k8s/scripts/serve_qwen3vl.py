@@ -284,6 +284,7 @@ def build_app(args: argparse.Namespace) -> FastAPI:
         finally:
             state["busy"] -= 1
             state["progress"] = time.time()
+        assert final is not None, rid  # generate() yields at least the finished output
         o = final.outputs[0]
         state["n"] += 1
         res = {

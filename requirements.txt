@@ -7,4 +7,5 @@
 # Dev tools
 ruff
 mypy
+types-requests
 pytest

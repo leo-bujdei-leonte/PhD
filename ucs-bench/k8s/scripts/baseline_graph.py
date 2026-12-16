@@ -38,6 +38,7 @@ import time
 import types
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 REPO = Path(os.environ.get("UCS_REPO", "/pvc/UCS-Bench"))
 VARIANTS = ("frames", "text", "text_kf")
@@ -130,6 +131,7 @@ def keyframe_paths(spatial_items) -> list[str]:
     paths = []
     for it in spatial_items:
         for kf in it.get("keyframes") or []:
+            p: str | None
             if isinstance(kf, str):
                 p = kf
             elif isinstance(kf, dict):
@@ -142,7 +144,9 @@ def keyframe_paths(spatial_items) -> list[str]:
 
 
 def frame_sec(path: str) -> int:
-    return int(re.search(r"frame_(\d+)\.jpg$", path).group(1)) - 1  # frame_000001 = 0 s
+    m = re.search(r"frame_(\d+)\.jpg$", path)
+    assert m, path
+    return int(m.group(1)) - 1  # frame_000001 = 0 s
 
 
 def run(args) -> None:
@@ -341,13 +345,13 @@ def merge(out_path: str, shard_paths: list[str]) -> None:
     keys = [(r["video_uid"], r["qid"]) for r in rows]
     assert len(keys) == len(set(keys)), "duplicate questions across shards"
     variants = sorted({v for r in rows for v in r["variants"]}, key=VARIANTS.index)
-    res = {
+    res: dict[str, Any] = {
         "questions": len(rows),
         "skipped": sum("skipped" in r for r in rows),
         "variants": {},
     }
     for v in variants:
-        stats = {
+        stats: dict[str, defaultdict[str, list[int]]] = {
             k: defaultdict(lambda: [0, 0])
             for k in ("by_qtype", "by_category", "by_subcategory")
         }
